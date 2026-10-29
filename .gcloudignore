@@ -1,0 +1,10 @@
+.git
+.github
+node_modules
+dist
+assets
+docs
+examples
+scripts
+.env
+.env.*

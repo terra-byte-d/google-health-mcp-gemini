@@ -18,6 +18,7 @@ import { resolveDate, type TodayContext } from "./dates.js";
 import { fetchWithRetry } from "./http-retry.js";
 import { redactErrorMessage } from "./redaction.js";
 import { TokenStore } from "./token-store.js";
+import { getRemoteContext } from "../remote/request-context.js";
 
 export interface PageParams {
   pageSize?: number;
@@ -196,7 +197,9 @@ export class GoogleHealthClient {
       body: new URLSearchParams({ token: token.refresh_token ?? token.access_token }).toString()
     });
     await this.parseResponse(response);
-    await this.tokenStore.withLock(async () => this.tokenStore.clear());
+    if (!getRemoteContext()) {
+      await this.tokenStore.withLock(async () => this.tokenStore.clear());
+    }
     return { ok: true, token_path: this.config.tokenPath, local_tokens_cleared: true };
   }
 
@@ -275,6 +278,12 @@ export class GoogleHealthClient {
   }
 
   private async getValidToken(): Promise<GoogleHealthTokenSet> {
+    const remote = getRemoteContext();
+    if (remote) {
+      // Remote (multi-user) mode: the token comes from the caller's bearer token,
+      // never from the shared token file. Refresh is the MCP client's job (via /token).
+      return { access_token: remote.googleAccessToken, expires_at: remote.expiresAt, scope: remote.scope };
+    }
     const tokens = await this.tokenStore.read();
     if (!tokens?.access_token) {
       throw new Error("Google Health token not found. Run google-health-mcp-server auth, or use google_health_get_auth_url then google_health_exchange_code.");
@@ -285,6 +294,9 @@ export class GoogleHealthClient {
   }
 
   private async refreshToken(force: boolean): Promise<GoogleHealthTokenSet> {
+    if (getRemoteContext()) {
+      throw new Error("Google Health access token was rejected or expired. Reconnect this MCP server (your client should refresh its token automatically).");
+    }
     return this.tokenStore.withLock(async () => {
       const current = await this.tokenStore.read();
       if (!current?.refresh_token) {

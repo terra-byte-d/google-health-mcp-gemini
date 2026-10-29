@@ -10,14 +10,16 @@ import { registerGoogleHealthPrompts } from "./prompts/google-health-prompts.js"
 import { registerGoogleHealthResources } from "./resources/google-health-resources.js";
 import { installClientSafeToolSchemas } from "./services/client-safe-json-schema.js";
 import { registerGoogleHealthTools } from "./tools/google-health-tools.js";
+import { isRemoteMode } from "./remote/request-context.js";
+import { runRemote } from "./remote/server.js";
 
-function createServer(): McpServer {
+function createServer(remote = false): McpServer {
   const server = new McpServer({
     name: SERVER_NAME,
     version: SERVER_VERSION
   });
 
-  registerGoogleHealthTools(server);
+  registerGoogleHealthTools(server, { remote });
   registerGoogleHealthResources(server);
   registerGoogleHealthPrompts(server);
   installClientSafeToolSchemas(server);
@@ -86,7 +88,10 @@ if (cliResult !== undefined) {
 } else if (process.exitCode === undefined) {
   const transport = process.env.GOOGLE_HEALTH_MCP_TRANSPORT ?? (args.has("--http") ? "http" : "stdio");
 
-  if (transport === "http") {
+  if (transport === "remote" || args.has("--remote") || isRemoteMode()) {
+    process.env.GOOGLE_HEALTH_MCP_TRANSPORT = "remote";
+    await runRemote(() => createServer(true));
+  } else if (transport === "http") {
     await runHttp();
   } else {
     await runStdio();

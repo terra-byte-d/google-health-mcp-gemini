@@ -21,7 +21,11 @@ export function getConfig(options: ConfigOptions = {}): GoogleHealthConfig {
   const value = (name: keyof typeof sources.values) => envValue(env, name) ?? sources.values[name];
   const clientId = value("GOOGLE_HEALTH_CLIENT_ID");
   const clientSecret = value("GOOGLE_HEALTH_CLIENT_SECRET");
-  const redirectUri = value("GOOGLE_HEALTH_REDIRECT_URI");
+  // In remote mode the OAuth callback is served by this server itself (see src/remote/oauth.ts).
+  const remoteMode = (envValue(env, "GOOGLE_HEALTH_MCP_TRANSPORT") ?? "").toLowerCase() === "remote";
+  const publicUrl = envValue(env, "MCP_PUBLIC_URL")?.replace(/\/+$/, "");
+  const redirectUri = value("GOOGLE_HEALTH_REDIRECT_URI")
+    ?? (remoteMode ? (publicUrl ? `${publicUrl}/oauth/callback` : "remote:/oauth/callback") : undefined);
   const tokenPath = value("GOOGLE_HEALTH_TOKEN_PATH") ?? join(homeDir, ".google-health-mcp", "tokens.json");
   const cachePath = value("GOOGLE_HEALTH_CACHE_PATH") ?? join(homeDir, ".google-health-mcp", "cache.sqlite");
   const apiBaseUrl = value("GOOGLE_HEALTH_API_BASE_URL") ?? GOOGLE_HEALTH_API_BASE_URL;

@@ -56,7 +56,8 @@
     "test:synthetic-demo": "node scripts/test-synthetic-demo.mjs",
     "test:revoke-gate": "node scripts/test-revoke-gate.mjs",
     "test:headless-auth": "node scripts/headless-auth-test.mjs",
-    "test:skill-surface": "node scripts/test-skill-surface.mjs"
+    "test:skill-surface": "node scripts/test-skill-surface.mjs",
+    "start:remote": "GOOGLE_HEALTH_MCP_TRANSPORT=remote node dist/index.js"
   },
   "keywords": [
     "mcp",

@@ -62,7 +62,29 @@ function endpointOutput(endpoint: string, privacy_mode: "summary" | "structured"
   return { endpoint, privacy_mode, data };
 }
 
-export function registerGoogleHealthTools(server: McpServer): void {
+/**
+ * Tools that only make sense for the single-user local install: they read or write
+ * files on the server's disk (token file, local config, wellness profile JSON) or run
+ * the manual OAuth dance. In remote mode OAuth is handled by the MCP connection itself
+ * and the server's disk is shared by every user, so these are not registered.
+ */
+export const LOCAL_ONLY_TOOLS = new Set([
+  "google_health_get_auth_url",
+  "google_health_exchange_code",
+  "google_health_connection_status",
+  "google_health_privacy_audit",
+  "google_health_cache_status",
+  "google_health_profile_get",
+  "google_health_profile_update",
+  "google_health_onboarding"
+]);
+
+export interface RegisterToolsOptions {
+  remote?: boolean;
+}
+
+export function registerGoogleHealthTools(mcpServer: McpServer, options: RegisterToolsOptions = {}): void {
+  const server = options.remote ? remoteToolFilter(mcpServer) : mcpServer;
   server.registerTool("google_health_data_inventory", {
     title: "Google Health Data Inventory",
     description: "Inventory supported Google Health data types, auth scopes, privacy modes and recommended first calls without calling Google APIs.",
@@ -640,4 +662,16 @@ export function registerGoogleHealthTools(server: McpServer): void {
   // supporting rails (input schema, write gate, nutrient normalizer, v4 DataPoint builder, client
   // method) already exist. See CONTRIBUTING.md → "Planned: nutrition write" for the wiring plan and
   // the open TO-VERIFY items before enabling a live POST.
+}
+
+function remoteToolFilter(mcpServer: McpServer): McpServer {
+  const register = mcpServer.registerTool.bind(mcpServer) as (...args: unknown[]) => unknown;
+  return new Proxy(mcpServer, {
+    get(target, prop, receiver) {
+      if (prop === "registerTool") {
+        return (name: string, ...rest: unknown[]) => (LOCAL_ONLY_TOOLS.has(name) ? undefined : register(name, ...rest));
+      }
+      return Reflect.get(target, prop, receiver);
+    }
+  });
 }
