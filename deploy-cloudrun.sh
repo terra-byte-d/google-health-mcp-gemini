@@ -69,6 +69,10 @@ fi
 
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
 RUNTIME_SA="${RUNTIME_SA:-${PROJECT_NUMBER}-compute@developer.gserviceaccount.com}"
+# New projects no longer give the default compute account build permissions; source deploys
+# build as that account, so grant the Cloud Run Builder role (push images, write build logs).
+gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:${RUNTIME_SA}" \
+  --role=roles/run.builder --condition=None >/dev/null
 for s in google-health-client-secret mcp-token-secret; do
   gcloud secrets add-iam-policy-binding "$s" --member="serviceAccount:${RUNTIME_SA}" \
     --role=roles/secretmanager.secretAccessor >/dev/null
