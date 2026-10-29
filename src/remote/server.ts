@@ -47,9 +47,48 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
   app.get("/health", (_req, res) => {
     res.json({ ok: true, name: SERVER_NAME, version: SERVER_VERSION, transport: "remote" });
   });
+  // Simple public pages so the OAuth consent screen (Branding) has a homepage,
+  // privacy policy and terms link on the server's own domain.
+  const page = (title: string, body: string) =>
+    `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title>` +
+    `<body style="font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.6;color:#222">` +
+    `<h1 style="font-size:1.4rem">${title}</h1>${body}` +
+    `<p style="margin-top:2rem;font-size:.9rem"><a href="/">Home</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p></body></html>`;
+
   app.get("/", (req, res) => {
     const base = publicUrl ?? `${req.protocol}://${req.get("host")}`;
-    res.type("text/plain").send(`${SERVER_NAME} ${SERVER_VERSION}\nMCP endpoint: ${base}/mcp\n`);
+    res.type("html").send(page("Google Health MCP", `
+      <p>A private, self-hosted <a href="https://modelcontextprotocol.io">Model Context Protocol</a> server that lets an AI assistant
+      read the owner's Google Health (Fitbit / Pixel Watch) data after the owner signs in with Google.</p>
+      <p>MCP endpoint: <code>${base}/mcp</code></p>
+      <p>Access is limited to accounts explicitly allowed by the operator.</p>`));
+  });
+
+  app.get("/privacy", (_req, res) => {
+    res.type("html").send(page("Privacy policy", `
+      <p>This server is operated privately for personal use.</p>
+      <h2 style="font-size:1.1rem">What it accesses</h2>
+      <p>After you sign in with Google and grant permission, it reads the Google Health data you approved
+      (for example profile, activity, sleep, heart rate and nutrition) <strong>read-only</strong>, and your email address to check you are an allowed user.</p>
+      <h2 style="font-size:1.1rem">How data is used</h2>
+      <p>Data is fetched only when your AI assistant asks for it, and is returned only to that assistant on your behalf.
+      It is not sold, shared with third parties, used for advertising, or used to train models by this server.</p>
+      <h2 style="font-size:1.1rem">Storage</h2>
+      <p>The server keeps no database. Health data is not stored. Google access tokens are kept only in encrypted form
+      inside the tokens issued to your assistant. Standard request logs may be kept by Google Cloud.</p>
+      <h2 style="font-size:1.1rem">Your control</h2>
+      <p>You can revoke access at any time at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>
+      or by disconnecting the connector in your assistant.</p>
+      <p>Use of information received from Google APIs adheres to the
+      <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>`));
+  });
+
+  app.get("/terms", (_req, res) => {
+    res.type("html").send(page("Terms of service", `
+      <p>This is a private, personal-use service provided as-is, without warranty.</p>
+      <p>It provides general fitness and wellness context only and is <strong>not medical advice</strong>.
+      Consult a qualified clinician about any health concern.</p>
+      <p>Access may be changed or withdrawn at any time by the operator.</p>`));
   });
 
   app.use(router);
