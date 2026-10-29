@@ -45,13 +45,14 @@ export PROJECT_ID=your-project-id
 export GOOGLE_HEALTH_CLIENT_ID=xxxx.apps.googleusercontent.com
 export GOOGLE_HEALTH_CLIENT_SECRET=GOCSPX-xxxx
 export MCP_ALLOWED_EMAILS=you@gmail.com,partner@gmail.com   # or @yourdomain.com
-export REGION=europe-west2                                  # optional, default London
+export REGION=europe-west1                                  # optional; Tier 1 pricing region (Belgium)
 ./deploy-cloudrun.sh
 ```
 
 The script enables the required APIs, stores the client secret and a generated
 `MCP_TOKEN_SECRET` in Secret Manager, builds the container with Cloud Build, deploys it,
-and pins `MCP_PUBLIC_URL` to the service URL. It prints two things:
+and pins `MCP_PUBLIC_URL` to the service URL. It also applies the free-tier settings below.
+It prints two things:
 
 1. **Authorized redirect URI** — add `https://<service-url>/oauth/callback` to your OAuth
    Web client in the Console (Credentials → your client → Authorized redirect URIs → Save).
@@ -61,6 +62,30 @@ and pins `MCP_PUBLIC_URL` to the service URL. It prints two things:
 > Cloud Run services have two URL forms (`…-<hash>-<region>.a.run.app` and
 > `…-<project-number>.<region>.run.app`). The server always uses `MCP_PUBLIC_URL`, so only
 > the one the script pinned needs to be registered with Google.
+
+### Free-tier settings the script applies
+
+| Setting | Why |
+|---|---|
+| `--min-instances 0` | Scales to zero: nothing runs or bills while idle. First request after idle has a ~1–3 s cold start. |
+| `--cpu-throttling` (request-based billing) | CPU and memory are billed only while a request is being handled. |
+| `--max-instances 1` | Hard ceiling on concurrent spend; one instance handles 80 concurrent requests. |
+| `--cpu-boost` | Shorter cold starts, no idle cost. |
+| Region `europe-west1` | Tier 1 pricing, which the free tier is based on. London (`europe-west2`) is Tier 2. |
+| Secret versions pruned | Secret Manager bills active versions beyond a small free allowance; old ones are destroyed. |
+| Artifact Registry cleanup | Each deploy pushes a new image; only the newest 2 are kept, to stay under the 0.5 GB free storage. |
+| Build bucket lifecycle | Uploaded source tarballs are deleted after 7 days. |
+| Budget alert | Emails you at the first cent of spend (set `BUDGET_AMOUNT=0` to skip). Alerts don't stop spending. |
+
+### Staying signed in (avoid weekly re-login)
+
+While the OAuth consent screen is in **Testing**, Google expires refresh tokens after
+7 days, so you'd have to reconnect weekly. To avoid that, either:
+
+- use **Internal** user type (Google Workspace accounts only), or
+- set the app to **In production** (Google Auth Platform → Audience → Publish app). Without
+  verification you'll see an "unverified app" warning at sign-in and are capped at 100 users,
+  which is fine for personal use.
 
 ## 3. Connect a client
 
