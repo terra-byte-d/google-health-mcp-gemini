@@ -1,7 +1,7 @@
 {
-  "name": "google-health-mcp-unofficial",
-  "version": "0.7.8",
-  "description": "Unofficial local-first Google Health API v4 MCP server for AI health, sleep and activity agents.",
+  "name": "google-health-mcp-remote",
+  "version": "0.8.0",
+  "description": "Remote, multi-user Google Health API v4 MCP server with built-in OAuth 2.0, ready for Google Cloud Run. Fork of google-health-mcp-unofficial.",
   "type": "module",
   "bin": {
     "google-health-mcp-unofficial": "dist/index.js",
@@ -57,25 +57,27 @@
     "test:revoke-gate": "node scripts/test-revoke-gate.mjs",
     "test:headless-auth": "node scripts/headless-auth-test.mjs",
     "test:skill-surface": "node scripts/test-skill-surface.mjs",
-    "start:remote": "GOOGLE_HEALTH_MCP_TRANSPORT=remote node dist/index.js"
+    "start:remote": "GOOGLE_HEALTH_MCP_TRANSPORT=remote node dist/index.js",
+    "test:remote": "node scripts/remote-oauth-test.mjs",
+    "ci": "npm run typecheck && npm run build && npm run smoke && npm run test:remote"
   },
   "keywords": [
-    "mcp",
-    "model-context-protocol",
+    "ai-agents",
+    "cloud-run",
+    "fitness",
     "google-health",
     "google-health-api",
     "health",
-    "sleep",
     "heart-rate",
-    "fitness",
-    "ai-agents"
+    "mcp",
+    "model-context-protocol",
+    "oauth",
+    "remote-mcp",
+    "sleep",
+    "streamable-http"
   ],
-  "author": "David Mosiah",
+  "author": "Shreyamkmr (remote fork); David Mosiah (original)",
   "license": "MIT",
-  "funding": {
-    "type": "github",
-    "url": "https://github.com/sponsors/davidmosiah"
-  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.0",
     "better-sqlite3": "^12.9.0",
@@ -97,17 +99,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/davidmosiah/google-health-mcp.git"
+    "url": "git+https://github.com/Shreyamkmr/google-health-mcp-remote.git"
   },
   "bugs": {
-    "url": "https://github.com/davidmosiah/google-health-mcp/issues",
-    "email": "support@delx.ai"
+    "url": "https://github.com/Shreyamkmr/google-health-mcp-remote/issues"
   },
-  "homepage": "https://wellness.delx.ai/connectors/google-health",
-  "mcpName": "io.github.davidmosiah/google-health-mcp",
-  "publishConfig": {
-    "access": "public"
-  },
+  "homepage": "https://github.com/Shreyamkmr/google-health-mcp-remote#readme",
   "main": "dist/index.js",
   "overrides": {
     "qs": "6.16.0",
@@ -117,5 +114,6 @@
     "esbuild": "0.28.1",
     "@hono/node-server": "2.1.0",
     "body-parser": "2.3.0"
-  }
+  },
+  "private": true
 }

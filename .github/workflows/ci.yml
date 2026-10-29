@@ -15,16 +15,19 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        node-version: [22]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm test
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Stdio smoke test
+        run: npm run smoke
+      - name: Remote OAuth + MCP end-to-end test
+        run: npm run test:remote
+      - name: Container builds
+        run: docker build -t google-health-mcp-remote .

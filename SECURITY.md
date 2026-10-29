@@ -1,6 +1,17 @@
 # Security Policy
 
-Report security issues through GitHub issues if they do not contain secrets. Do not paste OAuth tokens, client secrets, raw GPS exports or private activity payloads.
+Report vulnerabilities privately via **GitHub → Security → Report a vulnerability** on
+[Shreyamkmr/google-health-mcp-remote](https://github.com/Shreyamkmr/google-health-mcp-remote/security).
+Non-sensitive issues can go in GitHub issues. Do not paste OAuth tokens, client secrets, `MCP_TOKEN_SECRET`, raw GPS exports or private activity payloads.
+
+## Remote mode (Cloud Run)
+
+- No server-side storage: client registrations, authorization codes and access/refresh tokens are AES-256-GCM sealed with `MCP_TOKEN_SECRET`; health data is never stored.
+- Google tokens are only ever held encrypted inside tokens issued to the MCP client.
+- `MCP_ALLOWED_EMAILS` is enforced at sign-in, on every MCP request and on every refresh.
+- PKCE S256 is required; authorization codes are single-use and expire after 5 minutes.
+- Secrets are read from Google Secret Manager at runtime, never baked into the image.
+- The single-user notes below about local token files apply to stdio/`--http` mode only.
 
 ## Sensitive Data
 

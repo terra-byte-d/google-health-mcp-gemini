@@ -1,3 +1,23 @@
+## 0.8.0 - 2026-10-29 — Remote (Cloud Run) release
+
+First release of the remote fork. The local stdio and `--http` modes are unchanged.
+
+### Added
+
+- **Remote transport** (`GOOGLE_HEALTH_MCP_TRANSPORT=remote`): multi-user Streamable HTTP MCP server for Google Cloud Run or any container host.
+- **Built-in OAuth 2.1 authorization server** following the MCP authorization spec: protected-resource and authorization-server metadata, dynamic client registration (RFC 7591), PKCE S256, refresh tokens. Sign-in is delegated to Google using your own OAuth 2.0 Web client.
+- **Stateless sealed tokens** (AES-256-GCM): no database, any instance can serve any request, scales to zero. Google tokens are never exposed to MCP clients. `MCP_TOKEN_SECRET` supports rotation (`new,old`).
+- **Per-request identity** via AsyncLocalStorage: every tool call uses the caller's own Google token.
+- **Email allowlist** (`MCP_ALLOWED_EMAILS`, emails and `@domain`s), enforced at sign-in, on every request and on refresh.
+- `/`, `/privacy` and `/terms` pages for the OAuth consent-screen branding.
+- `Dockerfile`, `deploy-cloudrun.sh` (free-tier tuned: scale to zero, request billing, max 1 instance, Tier 1 region, secret-version pruning, image cleanup, budget alert) and `DEPLOY-CLOUD-RUN.md`.
+- `scripts/remote-oauth-test.mjs`: 25-check end-to-end test of the OAuth + MCP flow against a mock Google.
+
+### Changed
+
+- In remote mode, tools that only make sense for a single local user (manual auth URL/code exchange, token-file status, privacy/cache audit of the server disk, local wellness profile) are not registered.
+- CI now runs typecheck, build, the stdio smoke test, the remote end-to-end test and a container build.
+
 ## Unreleased
 
 ### Fixed
