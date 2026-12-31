@@ -1,127 +1,108 @@
-# Deploying Google Health MCP as a remote HTTP server on Cloud Run
+# Deploying Google Health Remote MCP for Web Gemini on Cloud Run
 
-This fork adds a **remote, multi-user Streamable HTTP transport** with built-in OAuth 2.0.
-Instead of running locally over stdio with a token file, the server runs on Cloud Run and
-each person who connects signs in with their own Google account.
+This guide deploys the personal, strictly read-only Google Health Remote MCP server to Google Cloud Run inside the Always Free tier (`us-central1`, scale to zero, `max-instances=1`, distroless container under 500 MB) and connects it to Web Gemini Custom Apps (Remote MCP).
 
-```
-Claude / MCP client ──▶ https://<service>.run.app/mcp
-        │  (no token → 401 → discovers OAuth metadata)
-        ├─▶ /register        dynamic client registration (RFC 7591)
-        ├─▶ /authorize  ──▶  Google consent screen (your OAuth 2.0 Web client)
-        │                    Google ──▶ /oauth/callback
-        └─▶ /token           returns encrypted access + refresh tokens
-```
+## Architecture and security defaults
 
-- **Stateless** — client registrations, codes and tokens are AES-256-GCM sealed blobs, so
-  there's no database, any instance can serve any request, and it scales to zero.
-- **Google tokens never leave the server in plain text** — MCP clients only see sealed tokens.
-- **Per-user** — every request runs with the caller's own Google token.
-- Local-only tools (manual auth URL/code exchange, token-file status, local wellness profile)
-  are hidden in remote mode. All Google Health read tools, summaries and revoke still work.
-- The stdio and local `--http` modes are unchanged.
+- **Stateless OAuth 2.1 proxy**: Client registrations, authorization codes (60s TTL, bounded single-use cache), access tokens, and refresh tokens are sealed with AES-256-GCM using `MCP_TOKEN_SECRET`. No database is required.
+- **Fail-closed personal access**: `MCP_ALLOWED_EMAILS` is required at startup and checked on login, token refresh, and every `/mcp` call. `id_token` validation enforces `email_verified === true`, Google `iss`, matching `aud`, and unexpired `exp`.
+- **Strict DCR allowlist**: Dynamic client registration (`POST /register`) accepts only Google and Gemini official redirect URI patterns (`oauth-redirect{,-sandbox,-test}.googleusercontent.com/{r,a}/*` and `vertexaisearch.cloud.google.com/oauth-redirect`). Arbitrary `https://` URLs and `http://localhost` are rejected by default.
+- **Minimal read-only scopes**: Remote mode defaults to two scopes (`googlehealth.sleep.readonly` and `googlehealth.health_metrics_and_measurements.readonly`) plus `openid email`. Write scopes (`*.writeonly`) are rejected at startup.
+- **Dynamic scope-gated read-only tools**: Destructive tools (`google_health_revoke_access`), local disk tools, and tools whose scopes are not enabled (`google_health_get_profile`, `google_health_get_identity`, `google_health_get_settings`) are excluded from both `tools/list` and `tools/call`. Adding `GOOGLE_HEALTH_SCOPES` re-enables matching read-only tools automatically.
+- **Zero-leak logging**: Server logs sanitize tokens (`ya29.*`, `1//*`, `GOCSPX-*`, JWTs, sealed blobs), emails, user resource IDs, and upstream API error payloads.
 
-## 1. Google Cloud Console setup
+## 1. Configure Google Cloud and OAuth consent
 
-1. **Pick or create a project** with billing enabled.
-2. **Enable the Google Health API**: APIs & Services → Library → "Google Health API" → Enable.
-   (The deploy script also enables it.)
-3. **OAuth consent screen** (Google Auth Platform → Branding / Audience / Data access):
-   - User type **External** (or Internal for Workspace orgs).
-   - Add the scopes the server requests: `openid`, `email`, and the
-     `.../auth/googlehealth.*.readonly` scopes (profile, settings, activity_and_fitness,
-     health_metrics_and_measurements, sleep, nutrition).
-   - While in **Testing**, add every Google account that will connect under **Test users**.
-     Health scopes are sensitive; publishing to production requires Google verification.
-4. **Create the OAuth 2.0 credentials**: Credentials → Create credentials → OAuth client ID →
-   Application type **Web application**. Leave redirect URIs empty for now; you'll add the
-   Cloud Run URL after the first deploy. Copy the **Client ID** and **Client secret**.
+1. Create or select a Google Cloud project linked to a billing account.
+2. Enable **Google Health API** (`health.googleapis.com`).
+3. Configure **Google Auth Platform** (Branding, Audience, Data Access):
+   - Set **User type** to **External**.
+   - Add scopes: `openid`, `email`, `https://www.googleapis.com/auth/googlehealth.sleep.readonly`, and `https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly`.
+   - Under **Branding**, set Homepage, Privacy Policy, and Terms links to `https://<service-url>/`, `https://<service-url>/privacy`, and `https://<service-url>/terms` after first deploy.
+4. Choose your publishing mode (primary path and fallback):
+   - **Primary path (avoid 7-day token expiry)**: Switch **Audience -> Publishing status** to **In production** without formal Google verification, and rely on `MCP_ALLOWED_EMAILS` fail-closed enforcement so only your account can complete sign-in. Click through the "Google hasn't verified this app" warning when signing in.
+   - **Fallback path (if Restricted Health scopes block unverified production consent)**: Because `googlehealth.sleep.readonly` and `googlehealth.health_metrics_and_measurements.readonly` are restricted health scopes, Google Auth Platform may return `access_denied` ("This app is blocked") for unverified external apps in production. If that occurs, switch **Publishing status** back to **Testing**, add your Google account under **Test users**, and reconnect. No code or server config change is required. Refresh tokens in Testing mode expire after 7 days; when expired, `/mcp` returns `401` with `WWW-Authenticate` so Web Gemini prompts a clean re-login.
+5. Create an OAuth 2.0 **Web application** client under **APIs & Services -> Credentials** and copy the Client ID and Client Secret.
 
-## 2. Deploy
+## 2. Deploy to Cloud Run (`us-central1` Always Free)
+
+Keep personal values in an uncommitted `.env` file:
 
 ```bash
+cp .env.example .env
+# Edit .env with PROJECT_ID, REGION=us-central1, GOOGLE_HEALTH_CLIENT_ID,
+# GOOGLE_HEALTH_CLIENT_SECRET, and MCP_ALLOWED_EMAILS=you@gmail.com
+set -a && source .env && set +a
 gcloud auth login
-export PROJECT_ID=your-project-id
-export GOOGLE_HEALTH_CLIENT_ID=xxxx.apps.googleusercontent.com
-export GOOGLE_HEALTH_CLIENT_SECRET=GOCSPX-xxxx
-export MCP_ALLOWED_EMAILS=you@gmail.com,partner@gmail.com   # or @yourdomain.com
-export REGION=europe-west1                                  # optional; Tier 1 pricing region (Belgium)
 ./deploy-cloudrun.sh
 ```
 
-The script enables the required APIs, stores the client secret and a generated
-`MCP_TOKEN_SECRET` in Secret Manager, builds the container with Cloud Build, deploys it,
-and pins `MCP_PUBLIC_URL` to the service URL. It also applies the free-tier settings below.
-It prints two things:
+After deployment, copy the printed `https://<service-url>/oauth/callback` URL into your OAuth 2.0 Web client's **Authorized redirect URIs** and save.
 
-1. **Authorized redirect URI** — add `https://<service-url>/oauth/callback` to your OAuth
-   Web client in the Console (Credentials → your client → Authorized redirect URIs → Save).
-   It must match exactly.
-2. **MCP URL** — `https://<service-url>/mcp`.
+### Verify Always Free posture
 
-> Cloud Run services have two URL forms (`…-<hash>-<region>.a.run.app` and
-> `…-<project-number>.<region>.run.app`). The server always uses `MCP_PUBLIC_URL`, so only
-> the one the script pinned needs to be registered with Google.
+Run both checks after deployment:
 
-### Free-tier settings the script applies
+```bash
+gcloud run services describe google-health-mcp --region us-central1 \
+  --format='yaml(spec.template.metadata.annotations,spec.template.spec.containers[0].resources)'
 
-| Setting | Why |
-|---|---|
-| `--min-instances 0` | Scales to zero: nothing runs or bills while idle. First request after idle has a ~1–3 s cold start. |
-| `--cpu-throttling` (request-based billing) | CPU and memory are billed only while a request is being handled. |
-| `--max-instances 1` | Hard ceiling on concurrent spend; one instance handles 80 concurrent requests. |
-| `--cpu-boost` | Shorter cold starts, no idle cost. |
-| Region `europe-west1` | Tier 1 pricing, which the free tier is based on. London (`europe-west2`) is Tier 2. |
-| Secret versions pruned | Secret Manager bills active versions beyond a small free allowance; old ones are destroyed. |
-| Artifact Registry cleanup | Each deploy pushes a new image; only the newest 2 are kept, to stay under the 0.5 GB free storage. |
-| Build bucket lifecycle | Uploaded source tarballs are deleted after 7 days. |
-| Budget alert | Emails you at the first cent of spend (set `BUDGET_AMOUNT=0` to skip). Alerts don't stop spending. |
+gcloud artifacts docker images list \
+  "us-central1-docker.pkg.dev/${PROJECT_ID}/cloud-run-source-deploy/google-health-mcp" \
+  --include-tags --format='table(package,version,CREATE_TIME)'
+```
 
-### Staying signed in (avoid weekly re-login)
+Confirm:
+- Region is `us-central1`.
+- `autoscaling.knative.dev/minScale` is omitted or `0`, `maxScale` is `1`, and `run.googleapis.com/cpu-throttling` is `true`.
+- Only 1 image digest remains in Artifact Registry and total repository storage is below 500 MB (check **Artifact Registry -> Repositories -> cloud-run-source-deploy** in Console).
+- Secret Manager holds 2 active versions (`google-health-client-secret` and `mcp-token-secret`).
 
-While the OAuth consent screen is in **Testing**, Google expires refresh tokens after
-7 days, so you'd have to reconnect weekly. To avoid that, either:
+## 3. Web Gemini Custom App E2E verification runbook
 
-- use **Internal** user type (Google Workspace accounts only), or
-- set the app to **In production** (Google Auth Platform → Audience → Publish app). Without
-  verification you'll see an "unverified app" warning at sign-in and are capped at 100 users,
-  which is fine for personal use.
+1. **Register the Custom App**:
+   - Open Web Gemini -> Custom Apps / Remote MCP settings -> add server URL `https://<service-url>/mcp`.
+   - Confirm OAuth discovery succeeds and redirects to Google sign-in.
+   - Approve the requested read-only permissions (`sleep.readonly` and `health_metrics_and_measurements.readonly`).
+2. **Verify all 5 Fitbit Air metrics**:
+   - Run a prompt requesting your latest daily summary and detailed check for:
+     - Sleep (`sleep`)
+     - Heart rate variability (`daily-heart-rate-variability`)
+     - Resting heart rate (`daily-resting-heart-rate`)
+     - Sleep skin temperature delta (`daily-sleep-temperature-derivations`)
+     - Blood oxygen saturation SpO2 (`daily-oxygen-saturation`)
+   - Example prompt: *"Google Health MCP を使って直近の睡眠、HRV、安静時心拍数、睡眠中の皮膚温変化、SpO2 を一覧で教えて。運動データやプロファイルは不要。"*
+   - Verify no activity (`steps`) 403 errors occur and no destructive or write tools appear.
+3. **Verify token refresh**:
+   - Wait more than 1 hour (after Google's access token expires) and send the same prompt again. Confirm data loads automatically without re-authentication.
+4. **Audit Cloud Logging for zero leakage**:
+   Run in Google Cloud Console (**Logging -> Logs Explorer**) or CLI:
 
-## 3. Connect a client
+   ```bash
+   gcloud logging read \
+     'resource.type="cloud_run_revision" AND resource.labels.service_name="google-health-mcp"' \
+     --limit=100 --format='value(timestamp,severity,textPayload,jsonPayload.message)'
+   ```
 
-- **Claude (web/desktop/mobile)**: Settings → Connectors → Add custom connector → paste
-  `https://<service-url>/mcp` → Connect → sign in with Google.
-- **Claude Code**: `claude mcp add --transport http google-health https://<service-url>/mcp`, then `/mcp` to sign in.
-- **MCP Inspector**: transport "Streamable HTTP", URL as above, then "Open Auth Settings → Quick OAuth Flow".
+   Verify the output contains zero matches for:
+   - `ya29.` (Google access token)
+   - `1//` (Google refresh token)
+   - `GOCSPX-` (OAuth client secret)
+   - `Bearer ` or `access.` / `refresh.` (sealed tokens)
+   - Your personal email address
+   - Raw biometric values or user resource IDs
 
 ## Configuration reference
 
-| Variable | Required | Purpose |
-|---|---|---|
-| `GOOGLE_HEALTH_CLIENT_ID` | yes | OAuth 2.0 Web client ID |
-| `GOOGLE_HEALTH_CLIENT_SECRET` | yes (secret) | OAuth 2.0 Web client secret |
-| `MCP_TOKEN_SECRET` | yes (secret) | ≥32 chars; encrypts tokens issued to clients. Comma-separate `new,old` to rotate without signing everyone out |
-| `MCP_PUBLIC_URL` | recommended | Fixed `https://` base URL; otherwise derived from the request |
-| `MCP_ALLOWED_EMAILS` | recommended | Comma list of allowed emails and/or `@domain`s. Checked at sign-in, on every request and on refresh |
-| `GOOGLE_HEALTH_SCOPES` | no | Override requested Google Health scopes |
-| `GOOGLE_HEALTH_PRIVACY_MODE` | no | `summary` / `structured` (default) / `raw` |
-| `GOOGLE_HEALTH_MCP_TRANSPORT` | set in image | `remote` enables this mode |
-
-## Run the remote server locally
-
-```bash
-npm ci && npm run build
-export GOOGLE_HEALTH_CLIENT_ID=… GOOGLE_HEALTH_CLIENT_SECRET=…
-export MCP_TOKEN_SECRET="$(openssl rand -base64 48)"
-export MCP_PUBLIC_URL=http://localhost:8080 PORT=8080
-npm run start:remote
-# add http://localhost:8080/oauth/callback as a redirect URI on the OAuth client
-```
-
-## Security notes
-
-- Access tokens expire with the underlying Google token (~1 hour); clients refresh via `/token`.
-- Removing someone from `MCP_ALLOWED_EMAILS` blocks them on their next request.
-- Rotating `MCP_TOKEN_SECRET` (without keeping the old value) invalidates every issued token.
-- `google_health_revoke_access` revokes the caller's Google grant.
-- Dynamic registration accepts `https` redirect URIs and `http` only on localhost.
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `GOOGLE_HEALTH_CLIENT_ID` | Yes | None | OAuth 2.0 Web client ID |
+| `GOOGLE_HEALTH_CLIENT_SECRET` | Yes (Secret) | None | OAuth 2.0 Web client secret |
+| `MCP_TOKEN_SECRET` | Yes (Secret) | Auto-generated | >=32 chars; AES-256-GCM token encryption key (`new,old` to rotate) |
+| `MCP_ALLOWED_EMAILS` | Yes | None | Comma-separated allowed Google emails (fail-closed if empty) |
+| `MCP_PUBLIC_URL` | Recommended | Derived | Fixed `https://` Cloud Run base URL |
+| `GOOGLE_HEALTH_SCOPES` | No | `sleep.readonly`, `health_metrics_and_measurements.readonly` | Comma-separated read-only `*.readonly` scopes (`*.writeonly` rejected) |
+| `MCP_ALLOWED_REDIRECT_URIS` | No | Official Google/Gemini 7 patterns | Extra allowed `https://` redirect URI patterns (exact or trailing `/*`) |
+| `MCP_ALLOW_LOCALHOST_REDIRECT` | No | `false` | Set `true` only for local debugging with `http://localhost` redirect URIs |
+| `MCP_CORS_ORIGINS` | No | Disabled (`false`) | Comma-separated browser origins if browser CORS is ever needed |
+| `GOOGLE_HEALTH_PRIVACY_MODE` | No | `structured` | `structured` or `summary` (`raw` is always clamped to `structured` in remote mode) |
