@@ -2,7 +2,7 @@ import type { GoogleHealthClient } from "./google-health-client.js";
 import { resolveDate, todayIn, type TodayContext } from "./dates.js";
 import { profileTimezone } from "./profile-store.js";
 import { redactErrorMessage, sanitizeServerLog } from "./redaction.js";
-import { isRemoteMode } from "../remote/request-context.js";
+import { getRemoteContext, isRemoteMode } from "../remote/request-context.js";
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -31,7 +31,7 @@ async function safe<T>(fn: () => Promise<T>, endpoint: string): Promise<T | { er
   try {
     return await fn();
   } catch (error) {
-    const message = isRemoteMode()
+    const message = (isRemoteMode() || Boolean(getRemoteContext()))
       ? sanitizeServerLog(error)
       : redactErrorMessage(error instanceof Error ? error.message : String(error));
     process.stderr.write(`[google-health-mcp] summary domain error: ${message}\n`);

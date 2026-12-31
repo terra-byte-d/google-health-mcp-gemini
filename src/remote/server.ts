@@ -1,21 +1,27 @@
 import cors from "cors";
-import express, { type Request, type Response } from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { GOOGLE_HEALTH_AUTH_URL, GOOGLE_HEALTH_TOKEN_URL, SERVER_NAME, SERVER_VERSION } from "../constants.js";
 import { getConfig } from "../services/config.js";
 import { sanitizeServerLog } from "../services/redaction.js";
-import { createRemoteOAuth, parseAllowedEmails, parseAllowedRedirectUris } from "./oauth.js";
+import {
+  createRemoteOAuth,
+  escapeHtml,
+  parseAllowedEmails,
+  parseAllowedRedirectUris,
+  resolveSafeBaseUrl
+} from "./oauth.js";
 import { Sealer } from "./sealed.js";
 
 /**
- * Remote, multi-user Streamable HTTP MCP server (for Cloud Run or any container host).
+ * Remote, personal Streamable HTTP MCP server (for Cloud Run or any container host).
  *
  * Env:
  *   GOOGLE_HEALTH_CLIENT_ID / GOOGLE_HEALTH_CLIENT_SECRET  OAuth 2.0 "Web application" client from Google Cloud Console
  *   MCP_TOKEN_SECRET        >=32 chars; encrypts the tokens handed to MCP clients (comma-separate to rotate)
- *   MCP_PUBLIC_URL          optional fixed https base URL; otherwise derived from the request
- *   MCP_ALLOWED_EMAILS      optional comma list of emails and/or @domains allowed to sign in
+ *   MCP_PUBLIC_URL          recommended fixed https base URL; otherwise derived safely from the request
+ *   MCP_ALLOWED_EMAILS      required comma list of allowed Google account emails (fail-closed)
  *   PORT                    set by Cloud Run (default 8080)
  */
 export async function runRemote(createServer: () => McpServer): Promise<void> {
@@ -29,6 +35,7 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
   }
   const allowedRedirectUriPatterns = parseAllowedRedirectUris(env.MCP_ALLOWED_REDIRECT_URIS);
   const allowLocalhostRedirect = (env.MCP_ALLOW_LOCALHOST_REDIRECT ?? "").toLowerCase() === "true";
+  const allowInsecureTestUrls = (env.GOOGLE_OAUTH_ALLOW_INSECURE_TEST_URLS ?? "").toLowerCase() === "true";
   const corsOrigins = parseCorsOrigins(env.MCP_CORS_ORIGINS);
 
   const { router, requireBearer } = createRemoteOAuth({
@@ -38,6 +45,7 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
     allowedEmails,
     allowedRedirectUriPatterns,
     allowLocalhostRedirect,
+    allowInsecureTestUrls,
     googleAuthUrl: env.GOOGLE_OAUTH_AUTH_URL_OVERRIDE || GOOGLE_HEALTH_AUTH_URL,
     googleTokenUrl: env.GOOGLE_OAUTH_TOKEN_URL_OVERRIDE || GOOGLE_HEALTH_TOKEN_URL
   });
@@ -56,8 +64,7 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
   app.get("/health", (_req, res) => {
     res.json({ ok: true, name: SERVER_NAME, version: SERVER_VERSION, transport: "remote" });
   });
-  // Simple public pages so the OAuth consent screen (Branding) has a homepage,
-  // privacy policy and terms link on the server's own domain.
+
   const page = (title: string, body: string) =>
     `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title>` +
     `<body style="font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.6;color:#222">` +
@@ -65,7 +72,7 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
     `<p style="margin-top:2rem;font-size:.9rem"><a href="/">Home</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p></body></html>`;
 
   app.get("/", (req, res) => {
-    const base = publicUrl ?? `${req.protocol}://${req.get("host")}`;
+    const base = escapeHtml(resolveSafeBaseUrl(req, publicUrl));
     res.type("html").send(page("Google Health MCP", `
       <p>A private, self-hosted <a href="https://modelcontextprotocol.io">Model Context Protocol</a> server that lets an AI assistant
       read the owner's Google Health (Fitbit / Pixel Watch) data after the owner signs in with Google.</p>
@@ -78,7 +85,7 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
       <p>This server is operated privately for personal use.</p>
       <h2 style="font-size:1.1rem">What it accesses</h2>
       <p>After you sign in with Google and grant permission, it reads the Google Health data you approved
-      (for example profile, activity, sleep, heart rate and nutrition) <strong>read-only</strong>, and your email address to check you are an allowed user.</p>
+      (for example sleep and health metrics) <strong>read-only</strong>, and your email address to check you are an allowed user.</p>
       <h2 style="font-size:1.1rem">How data is used</h2>
       <p>Data is fetched only when your AI assistant asks for it, and is returned only to that assistant on your behalf.
       It is not sold, shared with third parties, used for advertising, or used to train models by this server.</p>
@@ -106,7 +113,7 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
     normalizeMcpAcceptHeader(req);
     const server = createServer();
     const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined, // stateless: every request is self-contained, so any instance can serve it
+      sessionIdGenerator: undefined,
       enableJsonResponse: true
     });
     res.on("close", () => {
@@ -124,12 +131,52 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
     }
   });
 
-  // Stateless server: no server-initiated SSE stream and no sessions to delete.
   const methodNotAllowed = (_req: Request, res: Response) => {
     res.status(405).set("Allow", "POST").json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null });
   };
   app.get("/mcp", requireBearer, methodNotAllowed);
   app.delete("/mcp", requireBearer, methodNotAllowed);
+
+  // Terminal Express error middleware: never emit raw body-parser SyntaxError snippets or stack traces.
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const httpErr = (err && typeof err === "object" ? err : {}) as { status?: unknown; type?: unknown };
+    const status = typeof httpErr.status === "number" && httpErr.status >= 400 && httpErr.status < 600
+      ? httpErr.status
+      : 500;
+    const errType = typeof httpErr.type === "string" ? httpErr.type : undefined;
+    const isBodyParserError =
+      err instanceof SyntaxError ||
+      errType === "entity.parse.failed" ||
+      errType === "entity.too.large" ||
+      errType === "charset.unsupported" ||
+      errType === "encoding.unsupported";
+
+    if (isBodyParserError) {
+      console.warn(`Rejected malformed HTTP request on ${req.method} ${req.path} (${errType ?? `HTTP ${status}`})`);
+    } else {
+      console.error(`Unhandled HTTP error on ${req.method} ${req.path}:`, sanitizeServerLog(err));
+    }
+
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+
+    if (req.path.startsWith("/mcp")) {
+      const code = status === 400 ? -32700 : status === 413 ? -32600 : -32603;
+      const message = status === 400 ? "Parse error" : status === 413 ? "Payload too large" : "Internal server error";
+      res.status(status).json({ jsonrpc: "2.0", error: { code, message }, id: null });
+      return;
+    }
+
+    const oauthCode = status >= 500 ? "server_error" : "invalid_request";
+    const description = status === 413
+      ? "Request payload too large."
+      : status === 400
+        ? "Malformed request body."
+        : "Internal server error.";
+    res.status(status).json({ error: oauthCode, error_description: description });
+  });
 
   const port = Number(env.PORT ?? env.GOOGLE_HEALTH_MCP_PORT ?? 8080);
   const host = env.GOOGLE_HEALTH_MCP_HOST ?? "0.0.0.0";

@@ -116,7 +116,10 @@ function checkRemoteDataTypeScope(
 ): string | undefined {
   if (!remote || !activeScopeFamilies) return undefined;
   const required = scopeFamilyForDataType(dataType);
-  if (required && !activeScopeFamilies.has(required)) {
+  if (!required) {
+    return `SCOPE_NOT_GRANTED: data_type "${dataType}" is not in the verified read-only Google Health data-type catalog.`;
+  }
+  if (!activeScopeFamilies.has(required)) {
     return `SCOPE_NOT_GRANTED: data_type "${dataType}" requires scope googlehealth.${required}.readonly, which is not enabled on this server.`;
   }
   return undefined;

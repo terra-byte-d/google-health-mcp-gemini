@@ -50,9 +50,35 @@ upsert_secret() {
 prune_secret_versions() {
   local name="$1" latest v
   latest="$(gcloud secrets versions list "$name" --filter='state!=DESTROYED' --sort-by='~createTime' --limit=1 --format='value(name.basename())')"
+  [ -n "$latest" ] || return 0
   for v in $(gcloud secrets versions list "$name" --filter='state!=DESTROYED' --format='value(name.basename())'); do
     [ "$v" = "$latest" ] || gcloud secrets versions destroy "$v" --secret="$name" --quiet >/dev/null
   done
+}
+
+ensure_cloudbuild_bucket_in_region() {
+  local bucket="gs://${PROJECT_ID}_cloudbuild"
+  local expected_loc actual_loc lifecycle_file
+  expected_loc="$(printf '%s' "$REGION" | tr '[:upper:]' '[:lower:]')"
+
+  if gcloud storage buckets describe "$bucket" >/dev/null 2>&1; then
+    actual_loc="$(gcloud storage buckets describe "$bucket" --format='value(location)' | tr '[:upper:]' '[:lower:]')"
+    if [ "$actual_loc" != "$expected_loc" ]; then
+      echo "ERROR: ${bucket} is in location '${actual_loc}', expected single-region '${expected_loc}' for Cloud Storage Always Free." >&2
+      echo "Delete or relocate ${bucket} before deploying, or set REGION to match." >&2
+      exit 1
+    fi
+    echo "  verified ${bucket} location=${actual_loc}"
+  else
+    gcloud storage buckets create "$bucket" --location="$REGION" --uniform-bucket-level-access >/dev/null
+    echo "  created ${bucket} in single-region ${REGION}"
+  fi
+
+  lifecycle_file="$(mktemp)"
+  echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":7}}]}' > "$lifecycle_file"
+  gcloud storage buckets update "$bucket" --lifecycle-file="$lifecycle_file" >/dev/null
+  rm -f "$lifecycle_file"
+  echo "  source bucket lifecycle set (7 days)"
 }
 
 echo "Storing secrets in Secret Manager (2 active versions max)..."
@@ -72,6 +98,9 @@ for s in google-health-client-secret mcp-token-secret; do
   gcloud secrets add-iam-policy-binding "$s" --member="serviceAccount:${RUNTIME_SA}" \
     --role=roles/secretmanager.secretAccessor >/dev/null
 done
+
+echo "Ensuring Cloud Build staging bucket stays in single-region ${REGION}..."
+ensure_cloudbuild_bucket_in_region
 
 # Use "|" as delimiter so comma-separated emails/scopes/redirect URIs survive intact.
 ENV_VARS="^|^GOOGLE_HEALTH_CLIENT_ID=${GOOGLE_HEALTH_CLIENT_ID}|MCP_ALLOWED_EMAILS=${MCP_ALLOWED_EMAILS}"
@@ -113,26 +142,23 @@ cat > "$POLICY_FILE" <<'JSON'
 ]
 JSON
 gcloud artifacts repositories set-cleanup-policies cloud-run-source-deploy \
-  --location="$REGION" --policy="$POLICY_FILE" --no-dry-run >/dev/null \
-  && echo "  cleanup policy set (keep newest 1)" || warn "could not set Artifact Registry cleanup policy"
+  --location="$REGION" --policy="$POLICY_FILE" --no-dry-run >/dev/null
+rm -f "$POLICY_FILE"
+echo "  cleanup policy set (keep newest 1)"
 
 # Prune older digests immediately so rapid same-day deploys never accumulate past 0.5 GB.
 IMAGE_PATH="${REGION}-docker.pkg.dev/${PROJECT_ID}/cloud-run-source-deploy/${SERVICE}"
-NEWEST_DIGEST="$(gcloud artifacts docker images list "$IMAGE_PATH" --sort-by='~CREATE_TIME' --limit=1 --format='value(version)' 2>/dev/null || true)"
-if [ -n "$NEWEST_DIGEST" ]; then
-  for d in $(gcloud artifacts docker images list "$IMAGE_PATH" --format='value(version)' 2>/dev/null || true); do
-    if [ "$d" != "$NEWEST_DIGEST" ]; then
-      gcloud artifacts docker images delete "${IMAGE_PATH}@${d}" --delete-tags --quiet >/dev/null 2>&1 || true
-    fi
-  done
-  echo "  pruned older image digests (kept ${NEWEST_DIGEST})"
+NEWEST_DIGEST="$(gcloud artifacts docker images list "$IMAGE_PATH" --sort-by='~CREATE_TIME' --limit=1 --format='value(version)')"
+if [ -z "$NEWEST_DIGEST" ]; then
+  echo "ERROR: could not determine newest image digest in ${IMAGE_PATH}." >&2
+  exit 1
 fi
-
-LIFECYCLE_FILE="$(mktemp)"
-echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":7}}]}' > "$LIFECYCLE_FILE"
-gcloud storage buckets update "gs://${PROJECT_ID}_cloudbuild" --lifecycle-file="$LIFECYCLE_FILE" >/dev/null 2>&1 \
-  && echo "  source bucket lifecycle set (7 days)" || warn "could not set lifecycle on gs://${PROJECT_ID}_cloudbuild"
-rm -f "$POLICY_FILE" "$LIFECYCLE_FILE"
+for d in $(gcloud artifacts docker images list "$IMAGE_PATH" --format='value(version)'); do
+  if [ "$d" != "$NEWEST_DIGEST" ]; then
+    gcloud artifacts docker images delete "${IMAGE_PATH}@${d}" --delete-tags --quiet >/dev/null
+  fi
+done
+echo "  pruned older image digests (kept ${NEWEST_DIGEST})"
 
 if [ "$BUDGET_AMOUNT" != "0" ]; then
   echo "Checking budget alert..."

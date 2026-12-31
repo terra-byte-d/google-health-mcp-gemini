@@ -1,4 +1,4 @@
-import { redactErrorMessage } from "./redaction.js";
+import { sanitizeServerLog } from "./redaction.js";
 
 /**
  * HTTP retry middleware with exponential backoff + jitter.
@@ -103,7 +103,7 @@ export async function fetchWithRetry(
         throw error;
       }
       const delay = computeBackoff(attempt, jitterRandom);
-      const message = redactErrorMessage(error instanceof Error ? error.message : String(error));
+      const message = sanitizeServerLog(error);
       logger(`${LOG_PREFIX} retry ${attempt + 1}/${MAX_ATTEMPTS} after ${delay}ms (error=${message})`);
       await sleep(delay);
     }

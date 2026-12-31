@@ -75,6 +75,20 @@ async function runHttp(): Promise<void> {
     }
   });
 
+  app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const httpErr = (err && typeof err === "object" ? err : {}) as { status?: unknown; type?: unknown };
+    const status = typeof httpErr.status === "number" && httpErr.status >= 400 && httpErr.status < 600 ? httpErr.status : 500;
+    const isParseErr = err instanceof SyntaxError || httpErr.type === "entity.parse.failed" || httpErr.type === "entity.too.large";
+    if (isParseErr) {
+      console.warn(`Rejected malformed HTTP request on ${req.method} ${req.path} (HTTP ${status})`);
+    } else {
+      console.error("Unhandled HTTP error:", sanitizeServerLog(err));
+    }
+    if (!res.headersSent) {
+      res.status(status).json({ jsonrpc: "2.0", error: { code: status === 400 ? -32700 : -32603, message: status === 400 ? "Parse error" : "Internal server error" }, id: null });
+    }
+  });
+
   app.listen(port, host, () => {
     console.error(`${SERVER_NAME} HTTP transport listening on http://${host}:${port}/mcp`);
   });
