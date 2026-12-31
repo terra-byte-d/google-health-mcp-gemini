@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import express, { type Request, type Response, type NextFunction, type Router } from "express";
 import { GOOGLE_HEALTH_AUTH_URL, GOOGLE_HEALTH_TOKEN_URL, SERVER_NAME, SERVER_VERSION } from "../constants.js";
 import type { GoogleHealthConfig } from "../types.js";
@@ -5,32 +6,45 @@ import { runWithRemoteContext } from "./request-context.js";
 import { nowSeconds, randomToken, s256, Sealer, type SealedPayload } from "./sealed.js";
 
 /**
- * Remote OAuth 2.1 layer (MCP authorization spec, 2025-06-18).
+ * Remote OAuth 2.1 layer (MCP authorization spec, 2025-06-18 / 2025-11-25).
  *
- * This server is both the MCP *resource server* and an OAuth *authorization server*
- * that delegates the actual login to Google:
- *
- *   MCP client ──/authorize──▶ this server ──▶ Google consent (your OAuth 2.0 Web client)
- *   Google ──/oauth/callback──▶ this server ──code──▶ MCP client ──/token──▶ this server
- *
- * Google tokens never leave the server in plaintext: the MCP client receives sealed
- * (AES-256-GCM) access/refresh tokens that only this server can open. Dynamic client
- * registration (RFC 7591) is supported so Claude, Claude Code, MCP Inspector, etc.
- * can connect with just the server URL.
+ * This server is both the MCP resource server and an OAuth authorization server
+ * that delegates login to Google. Google tokens never leave the server in plaintext:
+ * MCP clients receive AES-256-GCM sealed tokens that only this server can open.
  */
 
 const ACCESS_TOKEN_SKEW_SECONDS = 60;
 const AUTHZ_TTL_SECONDS = 10 * 60;
-const CODE_TTL_SECONDS = 5 * 60;
+const CODE_TTL_SECONDS = 60;
+const MAX_USED_CODES = 256;
+const MAX_REDIRECT_URIS = 16;
 const IDENTITY_SCOPES = ["openid", "email"];
+const GOOGLE_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
+const TOKEN_AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"] as const;
+
+type TokenAuthMethod = (typeof TOKEN_AUTH_METHODS)[number];
+
+export const DEFAULT_ALLOWED_REDIRECT_URI_PATTERNS: readonly string[] = [
+  "https://oauth-redirect.googleusercontent.com/r/*",
+  "https://oauth-redirect.googleusercontent.com/a/*",
+  "https://oauth-redirect-sandbox.googleusercontent.com/r/*",
+  "https://oauth-redirect-sandbox.googleusercontent.com/a/*",
+  "https://oauth-redirect-test.googleusercontent.com/r/*",
+  "https://oauth-redirect-test.googleusercontent.com/a/*",
+  "https://vertexaisearch.cloud.google.com/oauth-redirect"
+];
 
 export interface RemoteOAuthOptions {
   config: GoogleHealthConfig;
   sealer: Sealer;
   /** Fixed public base URL (e.g. https://google-health-mcp-xxxx.a.run.app). Derived from the request if omitted. */
   publicUrl?: string;
-  /** Lower-cased emails and/or "@domain" entries. Empty = any Google account that can complete consent. */
+  /** Lower-cased emails and/or "@domain" entries. Required (fail-closed if empty). */
   allowedEmails: string[];
+  /** Extra allowed redirect URI patterns (exact or trailing /*) appended to DEFAULT_ALLOWED_REDIRECT_URI_PATTERNS. */
+  allowedRedirectUriPatterns?: string[];
+  /** Allow http://localhost, 127.0.0.1, [::1] redirect URIs only when explicitly enabled. */
+  allowLocalhostRedirect?: boolean;
   /** Overridable for tests. */
   googleAuthUrl?: string;
   googleTokenUrl?: string;
@@ -40,12 +54,15 @@ interface ClientRecord extends SealedPayload {
   typ: "client";
   redirect_uris: string[];
   client_name?: string;
+  auth_method?: TokenAuthMethod;
+  secret_sha256?: string;
 }
 
 interface AuthzState extends SealedPayload {
   typ: "authz";
   client_id: string;
   redirect_uri: string;
+  redirect_uri_present: boolean;
   state?: string;
   code_challenge: string;
   google_verifier: string;
@@ -64,7 +81,9 @@ interface AuthCode extends SealedPayload {
   jti: string;
   client_id: string;
   redirect_uri: string;
+  redirect_uri_present: boolean;
   code_challenge: string;
+  resource?: string;
   email?: string;
   google: GoogleGrant;
 }
@@ -88,15 +107,51 @@ export function parseAllowedEmails(value: string | undefined): string[] {
   return (value ?? "").split(/[\s,]+/).map((v) => v.trim().toLowerCase()).filter(Boolean);
 }
 
+export function parseAllowedRedirectUris(value: string | undefined): string[] {
+  return (value ?? "").split(/[\s,]+/).map((v) => v.trim()).filter(Boolean);
+}
+
 export function isEmailAllowed(email: string | undefined, allowed: string[]): boolean {
-  if (allowed.length === 0) return true;
+  if (allowed.length === 0) return false;
   if (!email) return false;
   const e = email.toLowerCase();
   return allowed.some((rule) => (rule.startsWith("@") ? e.endsWith(rule) : e === rule));
 }
 
+export function isAcceptableRedirectUri(
+  uri: string,
+  options?: { allowedPatterns?: readonly string[]; allowLocalhost?: boolean }
+): boolean {
+  try {
+    const url = new URL(uri);
+    if (url.hash || url.username || url.password) return false;
+    if (uri.includes("\\") || url.pathname.includes("..")) return false;
+    const decodedPath = decodeURIComponent(url.pathname);
+    if (decodedPath.includes("..") || decodedPath.includes("\\")) return false;
+
+    if (url.protocol === "http:") {
+      return Boolean(options?.allowLocalhost) && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    }
+    if (url.protocol !== "https:") return false;
+
+    const patterns = options?.allowedPatterns ?? DEFAULT_ALLOWED_REDIRECT_URI_PATTERNS;
+    return patterns.some((pattern) => matchesRedirectPattern(url, pattern));
+  } catch {
+    return false;
+  }
+}
+
 export function createRemoteOAuth(options: RemoteOAuthOptions) {
   const { config, sealer, allowedEmails } = options;
+  if (allowedEmails.length === 0) {
+    throw new Error("MCP_ALLOWED_EMAILS is required in remote mode and cannot be empty (fail-closed).");
+  }
+
+  const allowedRedirectPatterns = [
+    ...DEFAULT_ALLOWED_REDIRECT_URI_PATTERNS,
+    ...(options.allowedRedirectUriPatterns ?? [])
+  ];
+  const allowLocalhostRedirect = Boolean(options.allowLocalhostRedirect);
   const googleAuthUrl = options.googleAuthUrl ?? GOOGLE_HEALTH_AUTH_URL;
   const googleTokenUrl = options.googleTokenUrl ?? GOOGLE_HEALTH_TOKEN_URL;
   const usedCodes = new Map<string, number>();
@@ -104,7 +159,16 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
   const baseUrl = (req: Request): string =>
     options.publicUrl ?? `${req.protocol}://${req.get("host")}`;
   const callbackUrl = (req: Request): string => `${baseUrl(req)}/oauth/callback`;
-  const resourceMetadataUrl = (req: Request): string => `${baseUrl(req)}/.well-known/oauth-protected-resource`;
+  const resourceMetadataUrl = (req: Request): string => `${baseUrl(req)}/.well-known/oauth-protected-resource/mcp`;
+
+  const isValidResource = (resource: string | undefined, req: Request): boolean => {
+    if (resource === undefined || resource === "") return true;
+    const normalized = normalizeUrl(resource);
+    if (!normalized) return false;
+    const base = normalizeUrl(baseUrl(req));
+    const mcp = normalizeUrl(`${baseUrl(req)}/mcp`);
+    return normalized === mcp || normalized === base;
+  };
 
   const router: Router = express.Router();
   router.use(express.urlencoded({ extended: false, limit: "64kb" }));
@@ -134,36 +198,60 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
       response_modes_supported: ["query"],
       grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
-      token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
+      token_endpoint_auth_methods_supported: [...TOKEN_AUTH_METHODS],
       scopes_supported: config.scopes,
       service_documentation: "https://github.com/davidmosiah/google-health-mcp"
     });
   };
   router.get("/.well-known/oauth-authorization-server", authorizationServer);
+  router.get("/.well-known/oauth-authorization-server/mcp", authorizationServer);
   router.get("/.well-known/openid-configuration", authorizationServer);
+  router.get("/.well-known/openid-configuration/mcp", authorizationServer);
 
   // ---------- Dynamic client registration (RFC 7591), stateless ----------
 
   router.post("/register", express.json({ limit: "64kb" }), (req: Request, res: Response) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris.filter((u): u is string => typeof u === "string") : [];
-    if (redirectUris.length === 0 || redirectUris.length > 10) {
-      return oauthError(res, 400, "invalid_redirect_uri", "Provide 1-10 redirect_uris.");
+    if (redirectUris.length === 0 || redirectUris.length > MAX_REDIRECT_URIS) {
+      return oauthError(res, 400, "invalid_redirect_uri", `Provide 1-${MAX_REDIRECT_URIS} redirect_uris.`);
     }
-    const bad = redirectUris.find((u) => !isAcceptableRedirectUri(u));
-    if (bad) return oauthError(res, 400, "invalid_redirect_uri", `Redirect URI not allowed: ${bad}. Use https, or http on localhost.`);
+    const bad = redirectUris.find((u) =>
+      !isAcceptableRedirectUri(u, { allowedPatterns: allowedRedirectPatterns, allowLocalhost: allowLocalhostRedirect })
+    );
+    if (bad) return oauthError(res, 400, "invalid_redirect_uri", "Redirect URI is not in the allowed allowlist.");
+
+    const rawAuthMethod = body.token_endpoint_auth_method;
+    const authMethod: TokenAuthMethod = rawAuthMethod === undefined ? "none" : rawAuthMethod as TokenAuthMethod;
+    if (typeof rawAuthMethod !== "undefined" && !isTokenAuthMethod(rawAuthMethod)) {
+      return oauthError(res, 400, "invalid_client_metadata", `Unsupported token_endpoint_auth_method. Supported: ${TOKEN_AUTH_METHODS.join(", ")}.`);
+    }
 
     const clientName = typeof body.client_name === "string" ? body.client_name.slice(0, 120) : undefined;
-    const clientId = sealer.seal({ typ: "client", redirect_uris: redirectUris, client_name: clientName } satisfies ClientRecord);
-    res.status(201).json({
+    const clientSecret = authMethod === "none" ? undefined : randomToken(32);
+    const clientRecord: ClientRecord = {
+      typ: "client",
+      redirect_uris: redirectUris,
+      client_name: clientName,
+      auth_method: authMethod,
+      secret_sha256: clientSecret ? s256(clientSecret) : undefined
+    };
+    const clientId = sealer.seal(clientRecord);
+
+    const response: Record<string, unknown> = {
       client_id: clientId,
       client_id_issued_at: nowSeconds(),
       client_name: clientName,
       redirect_uris: redirectUris,
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
-      token_endpoint_auth_method: "none"
-    });
+      token_endpoint_auth_method: authMethod
+    };
+    if (clientSecret) {
+      response.client_secret = clientSecret;
+      response.client_secret_expires_at = 0;
+    }
+    res.status(201).json(response);
   });
 
   // ---------- Authorization endpoint ----------
@@ -176,10 +264,16 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
     if (!redirectUri || !client.redirect_uris.includes(redirectUri)) {
       return htmlError(res, 400, "redirect_uri does not match the registered client.");
     }
+    if (!isAcceptableRedirectUri(redirectUri, { allowedPatterns: allowedRedirectPatterns, allowLocalhost: allowLocalhostRedirect })) {
+      return htmlError(res, 400, "redirect_uri is no longer allowed by server policy.");
+    }
     // From here on errors go back to the client's redirect_uri.
     if (q.response_type !== "code") return redirectError(res, redirectUri, q.state, "unsupported_response_type", "Only response_type=code is supported.");
     if (!q.code_challenge || (q.code_challenge_method ?? "plain") !== "S256") {
       return redirectError(res, redirectUri, q.state, "invalid_request", "PKCE with code_challenge_method=S256 is required.");
+    }
+    if (!isValidResource(q.resource, req)) {
+      return redirectError(res, redirectUri, q.state, "invalid_target", "Unsupported resource indicator.");
     }
 
     const googleVerifier = randomToken(48);
@@ -188,10 +282,11 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
       exp: nowSeconds() + AUTHZ_TTL_SECONDS,
       client_id: q.client_id!,
       redirect_uri: redirectUri,
+      redirect_uri_present: Boolean(q.redirect_uri),
       state: q.state,
       code_challenge: q.code_challenge,
       google_verifier: googleVerifier,
-      resource: q.resource
+      resource: q.resource || undefined
     };
 
     const params = new URLSearchParams({
@@ -233,10 +328,15 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
       return redirectError(res, authz.redirect_uri, authz.state, "server_error", "Google token exchange failed.");
     }
 
-    const email = emailFromIdToken(tokens.id_token);
+    const email = emailFromIdToken(tokens.id_token, config.clientId);
     if (!isEmailAllowed(email, allowedEmails)) {
-      console.warn(`Blocked sign-in for ${email ?? "unknown email"} (not in MCP_ALLOWED_EMAILS).`);
-      return htmlError(res, 403, `The Google account ${email ?? ""} is not allowed to use this server.`);
+      console.warn("Blocked sign-in: account is not allowed or id_token claims failed validation.");
+      return htmlError(res, 403, "This Google account is not authorized to use this server.");
+    }
+
+    const grantedScope = typeof tokens.scope === "string" ? tokens.scope.trim() : "";
+    if (grantedScope && !hasReadOnlyHealthScope(grantedScope)) {
+      return htmlError(res, 403, "No read-only Google Health scope was granted. Reconnect and approve the requested read-only health permissions.");
     }
 
     const code: AuthCode = {
@@ -245,7 +345,9 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
       jti: randomToken(16),
       client_id: authz.client_id,
       redirect_uri: authz.redirect_uri,
+      redirect_uri_present: authz.redirect_uri_present,
       code_challenge: authz.code_challenge,
+      resource: authz.resource,
       email,
       google: toGrant(tokens)
     };
@@ -261,26 +363,55 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
   router.post("/token", express.json({ limit: "64kb" }), async (req: Request, res: Response) => {
     res.set("Cache-Control", "no-store");
     const body = (req.body ?? {}) as Record<string, string | undefined>;
-    const clientId = body.client_id ?? basicClientId(req);
+    const basic = basicClientCredentials(req);
+    const clientId = body.client_id ?? basic?.clientId;
+    if (!clientId) {
+      return oauthError(res, 400, "invalid_request", "client_id is required.");
+    }
+
+    const client = sealer.unseal<ClientRecord>(clientId, "client");
+    if (!client) {
+      return oauthError(res, 401, "invalid_client", "Unknown or invalid client_id.");
+    }
+    if (client.secret_sha256) {
+      const presentedSecret = client.auth_method === "client_secret_basic"
+        ? basic?.clientSecret
+        : body.client_secret;
+      if (!presentedSecret || !safeHashEqual(s256(presentedSecret), client.secret_sha256)) {
+        return oauthError(res, 401, "invalid_client", "Client authentication failed.");
+      }
+    }
+
+    if (!isValidResource(body.resource, req)) {
+      return oauthError(res, 400, "invalid_target", "Unsupported resource indicator.");
+    }
 
     if (body.grant_type === "authorization_code") {
       const code = sealer.unseal<AuthCode>(body.code, "code");
       if (!code) return oauthError(res, 400, "invalid_grant", "Authorization code is invalid or expired.");
       pruneUsedCodes(usedCodes);
       if (usedCodes.has(code.jti)) return oauthError(res, 400, "invalid_grant", "Authorization code was already used.");
-      if (clientId && clientId !== code.client_id) return oauthError(res, 400, "invalid_grant", "client_id mismatch.");
-      if (body.redirect_uri && body.redirect_uri !== code.redirect_uri) return oauthError(res, 400, "invalid_grant", "redirect_uri mismatch.");
+      if (clientId !== code.client_id) return oauthError(res, 400, "invalid_grant", "client_id mismatch.");
+      if (code.redirect_uri_present && !body.redirect_uri) {
+        return oauthError(res, 400, "invalid_grant", "redirect_uri is required.");
+      }
+      if (body.redirect_uri !== undefined && body.redirect_uri !== code.redirect_uri) {
+        return oauthError(res, 400, "invalid_grant", "redirect_uri mismatch.");
+      }
+      if (code.resource && body.resource && normalizeUrl(body.resource) !== normalizeUrl(code.resource)) {
+        return oauthError(res, 400, "invalid_target", "resource mismatch.");
+      }
       if (!body.code_verifier || s256(body.code_verifier) !== code.code_challenge) {
         return oauthError(res, 400, "invalid_grant", "PKCE verification failed.");
       }
-      usedCodes.set(code.jti, code.exp ?? nowSeconds() + CODE_TTL_SECONDS);
+      recordUsedCode(usedCodes, code.jti, code.exp ?? nowSeconds() + CODE_TTL_SECONDS);
       return res.json(issueTokens(sealer, code.google, code.email, code.client_id));
     }
 
     if (body.grant_type === "refresh_token") {
       const refresh = sealer.unseal<RefreshToken>(body.refresh_token, "refresh");
       if (!refresh) return oauthError(res, 400, "invalid_grant", "Refresh token is invalid.");
-      if (clientId && clientId !== refresh.client_id) return oauthError(res, 400, "invalid_grant", "client_id mismatch.");
+      if (clientId !== refresh.client_id) return oauthError(res, 400, "invalid_grant", "client_id mismatch.");
       if (!isEmailAllowed(refresh.email, allowedEmails)) return oauthError(res, 400, "invalid_grant", "Account is no longer allowed.");
       try {
         const tokens = await googleTokenRequest(googleTokenUrl, {
@@ -310,7 +441,8 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
     const token = match ? sealer.unseal<AccessToken>(match[1].trim(), "access") : null;
     if (!token || !isEmailAllowed(token.email, allowedEmails)) {
       const error = match ? `, error="invalid_token", error_description="Access token is invalid or expired"` : "";
-      res.set("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadataUrl(req)}"${error}`);
+      const scopeAttr = config.scopes.length ? `, scope="${config.scopes.join(" ")}"` : "";
+      res.set("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadataUrl(req)}"${scopeAttr}${error}`);
       return res.status(401).json({ jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null });
     }
     runWithRemoteContext(
@@ -323,6 +455,51 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
 }
 
 // ---------- helpers ----------
+
+function isTokenAuthMethod(value: unknown): value is TokenAuthMethod {
+  return typeof value === "string" && (TOKEN_AUTH_METHODS as readonly string[]).includes(value);
+}
+
+function matchesRedirectPattern(url: URL, pattern: string): boolean {
+  try {
+    if (pattern.endsWith("/*")) {
+      const prefixUrl = new URL(pattern.slice(0, -1));
+      if (prefixUrl.protocol !== "https:") return false;
+      return (
+        url.origin === prefixUrl.origin &&
+        url.pathname.startsWith(prefixUrl.pathname) &&
+        url.pathname.length > prefixUrl.pathname.length
+      );
+    }
+    const exactUrl = new URL(pattern);
+    if (exactUrl.protocol !== "https:") return false;
+    return url.origin === exactUrl.origin && url.pathname === exactUrl.pathname;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    return `${url.origin}${url.pathname}`.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+function hasReadOnlyHealthScope(scopeString: string): boolean {
+  return scopeString
+    .split(/\s+/)
+    .some((s) => s.startsWith("https://www.googleapis.com/auth/googlehealth.") && !s.endsWith(".writeonly"));
+}
+
+function safeHashEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left, "utf8");
+  const b = Buffer.from(right, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
 
 function issueTokens(sealer: Sealer, grant: GoogleGrant, email: string | undefined, clientId: string) {
   const exp = Math.max(nowSeconds() + 60, grant.expires_at - ACCESS_TOKEN_SKEW_SECONDS);
@@ -368,48 +545,60 @@ async function googleTokenRequest(url: string, form: Record<string, string>): Pr
     // Non-JSON error body.
   }
   if (!response.ok || typeof data.access_token !== "string") {
-    throw new Error(`HTTP ${response.status} ${String(data.error ?? "")} ${String(data.error_description ?? "")}`.trim());
+    const errCode = typeof data.error === "string" && /^[a-z0-9_.-]{1,64}$/i.test(data.error) ? data.error : "token_error";
+    throw new Error(`HTTP ${response.status} ${errCode}`);
   }
   return data;
 }
 
-/** The id_token comes straight from Google's token endpoint over TLS, so reading its claims is safe here. */
-function emailFromIdToken(idToken: unknown): string | undefined {
+/** The id_token comes straight from Google's token endpoint over TLS; still enforce iss, aud, exp, and email_verified === true. */
+export function emailFromIdToken(idToken: unknown, expectedClientId: string): string | undefined {
   if (typeof idToken !== "string") return undefined;
   try {
-    const payload = JSON.parse(Buffer.from(idToken.split(".")[1] ?? "", "base64url").toString("utf8")) as Record<string, unknown>;
-    if (typeof payload.email !== "string") return undefined;
-    if (payload.email_verified === false) return undefined;
+    const parts = idToken.split(".");
+    if (parts.length !== 3 || !parts[1]) return undefined;
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<string, unknown>;
+    if (typeof payload.email !== "string" || !payload.email.includes("@")) return undefined;
+    if (payload.email_verified !== true) return undefined;
+    if (typeof payload.iss !== "string" || !GOOGLE_ISSUERS.has(payload.iss)) return undefined;
+    if (payload.aud !== expectedClientId) return undefined;
+    if (typeof payload.exp !== "number" || payload.exp <= nowSeconds()) return undefined;
     return payload.email.toLowerCase();
   } catch {
     return undefined;
   }
 }
 
-function isAcceptableRedirectUri(uri: string): boolean {
-  try {
-    const url = new URL(uri);
-    if (url.hash) return false;
-    if (url.protocol === "https:") return true;
-    if (url.protocol === "http:") return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function basicClientId(req: Request): string | undefined {
+function basicClientCredentials(req: Request): { clientId: string; clientSecret?: string } | undefined {
   const header = req.get("authorization") ?? "";
   const match = /^Basic\s+(.+)$/i.exec(header);
   if (!match) return undefined;
-  const decoded = Buffer.from(match[1], "base64").toString("utf8");
-  const idx = decoded.indexOf(":");
-  return decodeURIComponent(idx === -1 ? decoded : decoded.slice(0, idx));
+  try {
+    const decoded = Buffer.from(match[1], "base64").toString("utf8");
+    const idx = decoded.indexOf(":");
+    if (idx === -1) return { clientId: decodeURIComponent(decoded) };
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, idx)),
+      clientSecret: decodeURIComponent(decoded.slice(idx + 1))
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function pruneUsedCodes(used: Map<string, number>): void {
   const now = nowSeconds();
   for (const [jti, exp] of used) if (exp < now) used.delete(jti);
+  while (used.size >= MAX_USED_CODES) {
+    const oldest = used.keys().next().value;
+    if (oldest === undefined) break;
+    used.delete(oldest);
+  }
+}
+
+function recordUsedCode(used: Map<string, number>, jti: string, exp: number): void {
+  pruneUsedCodes(used);
+  used.set(jti, exp);
 }
 
 function oauthError(res: Response, status: number, error: string, description: string) {

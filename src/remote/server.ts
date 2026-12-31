@@ -4,7 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { GOOGLE_HEALTH_AUTH_URL, GOOGLE_HEALTH_TOKEN_URL, SERVER_NAME, SERVER_VERSION } from "../constants.js";
 import { getConfig } from "../services/config.js";
-import { createRemoteOAuth, parseAllowedEmails } from "./oauth.js";
+import { createRemoteOAuth, parseAllowedEmails, parseAllowedRedirectUris } from "./oauth.js";
 import { Sealer } from "./sealed.js";
 
 /**
@@ -23,12 +23,20 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
   const sealer = new Sealer((env.MCP_TOKEN_SECRET ?? "").split(","));
   const publicUrl = env.MCP_PUBLIC_URL?.trim().replace(/\/+$/, "") || undefined;
   const allowedEmails = parseAllowedEmails(env.MCP_ALLOWED_EMAILS);
+  if (allowedEmails.length === 0) {
+    throw new Error("MCP_ALLOWED_EMAILS is required in remote mode and cannot be empty (fail-closed).");
+  }
+  const allowedRedirectUriPatterns = parseAllowedRedirectUris(env.MCP_ALLOWED_REDIRECT_URIS);
+  const allowLocalhostRedirect = (env.MCP_ALLOW_LOCALHOST_REDIRECT ?? "").toLowerCase() === "true";
+  const corsOrigins = parseCorsOrigins(env.MCP_CORS_ORIGINS);
 
   const { router, requireBearer } = createRemoteOAuth({
     config,
     sealer,
     publicUrl,
     allowedEmails,
+    allowedRedirectUriPatterns,
+    allowLocalhostRedirect,
     googleAuthUrl: env.GOOGLE_OAUTH_AUTH_URL_OVERRIDE || GOOGLE_HEALTH_AUTH_URL,
     googleTokenUrl: env.GOOGLE_OAUTH_TOKEN_URL_OVERRIDE || GOOGLE_HEALTH_TOKEN_URL
   });
@@ -38,7 +46,7 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
   app.disable("x-powered-by");
   app.use(
     cors({
-      origin: true,
+      origin: corsOrigins.length > 0 ? corsOrigins : false,
       exposedHeaders: ["Mcp-Session-Id", "WWW-Authenticate"],
       allowedHeaders: ["Authorization", "Content-Type", "Mcp-Session-Id", "Mcp-Protocol-Version", "Last-Event-ID"]
     })
@@ -94,6 +102,7 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
   app.use(router);
 
   app.post("/mcp", requireBearer, express.json({ limit: "1mb" }), async (req: Request, res: Response) => {
+    normalizeMcpAcceptHeader(req);
     const server = createServer();
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless: every request is self-contained, so any instance can serve it
@@ -125,8 +134,27 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
   const host = env.GOOGLE_HEALTH_MCP_HOST ?? "0.0.0.0";
   app.listen(port, host, () => {
     console.error(`${SERVER_NAME} remote MCP listening on ${host}:${port} (endpoint /mcp)`);
-    if (allowedEmails.length === 0) {
-      console.error("WARNING: MCP_ALLOWED_EMAILS is empty — any Google account that can pass your OAuth consent screen can connect.");
-    }
   });
+}
+
+function parseCorsOrigins(value: string | undefined): string[] {
+  return (value ?? "").split(/[\s,]+/).map((v) => v.trim()).filter(Boolean);
+}
+
+function normalizeMcpAcceptHeader(req: Request): void {
+  const accept = (req.headers.accept ?? "").toLowerCase();
+  if (!accept || accept.includes("*/*") || (accept.includes("application/json") && !accept.includes("text/event-stream"))) {
+    const normalized = "application/json, text/event-stream";
+    req.headers.accept = normalized;
+    let updated = false;
+    for (let i = 0; i < req.rawHeaders.length - 1; i += 2) {
+      if (req.rawHeaders[i].toLowerCase() === "accept") {
+        req.rawHeaders[i + 1] = normalized;
+        updated = true;
+      }
+    }
+    if (!updated) {
+      req.rawHeaders.push("Accept", normalized);
+    }
+  }
 }
