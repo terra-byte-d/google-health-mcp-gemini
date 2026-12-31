@@ -2,6 +2,11 @@ node_modules/
 dist/
 .env
 .env.*
+!.env.example
+deploy.env
+*.local.sh
+.audit/
+todo.md
 *.log
 .DS_Store
 coverage/

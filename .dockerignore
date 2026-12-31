@@ -9,3 +9,10 @@ scripts
 *.md
 .env
 .env.*
+.audit
+todo.md
+*.local.sh
+deploy.env
+tokens.json
+config.json
+.google-health-mcp

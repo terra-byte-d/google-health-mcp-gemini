@@ -122,6 +122,36 @@ Try asking: *"How did I sleep last night?"*, *"Summarise my last run and whether
 - `google_health_revoke_access` revokes the caller's Google grant.
 - Report vulnerabilities via [SECURITY.md](SECURITY.md) / a private GitHub advisory.
 
+### Privacy and redaction contract
+
+- Coordinate-bearing leaf keys, always dropped in `structured` and `summary` modes (matched ignoring case, `_` and `-`):
+
+  <!-- gps-redacted-keys:start -->
+  `startLatitude`, `startLongitude`, `start_latlng`, `endLatitude`, `endLongitude`, `end_latlng`, `latitude`, `longitude`, `lat`, `lon`, `lng`, `latlng`, `coordinates`, `coordinate`, `gps`, `gpx`, `geoPolylineDTO`, `map`, `polyline`, `summary_polyline`, `activities-tracker-gps`, `latitudeE7`, `longitudeE7`, `latE7`, `lngE7`, `lonE7`, `startLatitudeE7`, `startLongitudeE7`, `endLatitudeE7`, `endLongitudeE7`, `lat_deg`, `lng_deg`, `lon_deg`, `latitudeDegrees`, `longitudeDegrees`
+  <!-- gps-redacted-keys:end -->
+
+- Location container keys, dropped as a whole object when they hold a place record:
+
+  <!-- gps-redacted-containers:start -->
+  `location`, `locations`, `geoLocation`, `geoLocations`, `geo`, `geoJson`, `route`, `routes`, `position`, `positions`, `waypoint`, `waypoints`, `trackPoint`, `trackPoints`, `placeVisit`
+  <!-- gps-redacted-containers:end -->
+
+- Stated limits verified by `npm run test:declared-limits` (including altitude handling and summary flattening):
+
+  <!-- declared-limits:start -->
+  - `default_mode_is_structured` — with no `privacy_mode` argument and no `GOOGLE_HEALTH_PRIVACY_MODE`, every read runs in `structured`.
+  - `raw_requires_explicit_user_intent` — an agent asking for `privacy_mode=raw` is refused with `USER_ACTION_REQUIRED` unless it also passes `explicit_user_intent=true`.
+  - `local_raw_default_needs_no_per_call_intent` — `GOOGLE_HEALTH_PRIVACY_MODE=raw` in your own config or environment is honoured on every call with no per-call intent; the gate is about agent escalation, not about the machine owner.
+  - `raw_is_an_unfiltered_passthrough` — `raw` returns the upstream payload unchanged; redaction is a property of `structured` and `summary`, never of `raw`.
+  - `structured_drops_identity_and_secret_keys` — tokens, `authorization`, e-mail, names and avatars are dropped at any depth in `structured`, while physiology and provenance survive.
+  - `summary_is_never_less_restrictive_than_structured` — `summary` strips first and summarizes after, so nothing `structured` drops can reappear in `summary`.
+  - `summary_flattens_numeric_leaves_to_depth_2` — `summary` promotes numeric leaves down to depth 2 of the data-type payload into `value`; anything deeper is not reported at all.
+  - `summary_promotes_unlisted_coordinate_keys` — a coordinate key outside the lists above is promoted by `summary`, not hidden. The key list is the boundary, not the mode.
+  - `altitude_and_elevation_are_not_location` — `altitude` is an official v4 data type (`activity_and_fitness`) and survives redaction, as does `elevation`; an altitude alone does not localize a user.
+  - `altitude_inside_a_place_container_is_dropped` — the same altitude inside a redacted location container dies with the container.
+  - `location_guard_never_observed_upstream` — NOT VERIFIED: Google Health API v4 documents no location/route data type, so no test here has ever seen a real Google payload carrying coordinates. The key list is a forward-compatible guard derived from Google's own encodings, not a measured fix for an observed leak.
+  <!-- declared-limits:end -->
+
 ## Running locally
 
 All original modes still work:
@@ -136,6 +166,7 @@ npm run start:remote               # remote mode on :8080 (needs the env vars ab
 For local remote mode, add `http://localhost:8080/oauth/callback` to your OAuth client and set
 `MCP_PUBLIC_URL=http://localhost:8080`.
 The original single-user documentation is kept in [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md).
+Local CLI diagnostics also support `support --feedback --json` (anonymous setup feedback) and `coverage --live --json` (redacted live data coverage).
 
 ## Development
 

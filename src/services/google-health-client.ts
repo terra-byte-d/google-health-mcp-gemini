@@ -12,7 +12,7 @@ import {
 } from "../constants.js";
 import type { GoogleHealthConfig, GoogleHealthTokenSet } from "../types.js";
 import { NUTRITION_DATA_TYPE } from "./google-v4-nutrition-datapoint.js";
-import { disabledCacheStatus, GoogleHealthCache, type CacheStatus } from "./cache.js";
+import { disabledCacheStatus, type CacheStatus } from "./cache-status.js";
 import { fetchWithCache, getCacheStats } from "./http-cache.js";
 import { resolveDate, type TodayContext } from "./dates.js";
 import { fetchWithRetry } from "./http-retry.js";
@@ -77,7 +77,6 @@ function base64UrlEncode(buffer: Buffer): string {
 
 export class GoogleHealthClient {
   private readonly tokenStore: TokenStore;
-  private cache?: GoogleHealthCache;
 
   constructor(private readonly config: GoogleHealthConfig) {
     this.tokenStore = new TokenStore(config.tokenPath);
@@ -363,11 +362,6 @@ export class GoogleHealthClient {
       throw new Error(`Google Health API HTTP ${response.status}: ${redactErrorMessage(details || response.statusText)}`);
     }
     return payload ?? {};
-  }
-
-  private getCache(): GoogleHealthCache {
-    this.cache ??= new GoogleHealthCache(this.config.cachePath);
-    return this.cache;
   }
 
   private async fetchWithRetry(url: string, init: RequestInit): Promise<Response> {

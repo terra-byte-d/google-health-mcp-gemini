@@ -64,7 +64,16 @@ const child = spawn("node", ["dist/index.js"], {
 });
 let log = "";
 child.stderr.on("data", (d) => (log += d));
-await new Promise((r) => setTimeout(r, 1200));
+for (let i = 0; i < 80; i++) {
+  if (child.exitCode !== null) throw new Error(`Remote server exited early with code ${child.exitCode}: ${log}`);
+  try {
+    const h = await fetch(`${BASE}/health`);
+    if (h.ok) break;
+  } catch {
+    // Wait until listening.
+  }
+  await new Promise((r) => setTimeout(r, 100));
+}
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra = "") => { cond ? pass++ : fail++; console.log(`${cond ? "PASS" : "FAIL"} ${name}${!cond && extra ? " :: " + extra : ""}`); };
