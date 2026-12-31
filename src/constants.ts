@@ -17,6 +17,11 @@ export const DEFAULT_SCOPES = [
   "https://www.googleapis.com/auth/googlehealth.nutrition.readonly"
 ];
 
+export const REMOTE_DEFAULT_SCOPES = [
+  "https://www.googleapis.com/auth/googlehealth.sleep.readonly",
+  "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly"
+];
+
 // Opt-in nutrition WRITE scope. Intentionally excluded from DEFAULT_SCOPES so the read-only
 // presets (basic/activity/sleep/full) stay read-only and existing users are never forced to
 // re-consent to a write scope (and connection-status never reports it as a missing recommended

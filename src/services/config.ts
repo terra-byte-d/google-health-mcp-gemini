@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_SCOPES, GOOGLE_HEALTH_API_BASE_URL } from "../constants.js";
+import { DEFAULT_SCOPES, GOOGLE_HEALTH_API_BASE_URL, REMOTE_DEFAULT_SCOPES } from "../constants.js";
 import type { PrivacyMode, GoogleHealthConfig } from "../types.js";
 import { loadConfigSources } from "./local-config.js";
 
@@ -29,7 +29,14 @@ export function getConfig(options: ConfigOptions = {}): GoogleHealthConfig {
   const tokenPath = value("GOOGLE_HEALTH_TOKEN_PATH") ?? join(homeDir, ".google-health-mcp", "tokens.json");
   const cachePath = value("GOOGLE_HEALTH_CACHE_PATH") ?? join(homeDir, ".google-health-mcp", "cache.sqlite");
   const apiBaseUrl = value("GOOGLE_HEALTH_API_BASE_URL") ?? GOOGLE_HEALTH_API_BASE_URL;
-  const scopes = (value("GOOGLE_HEALTH_SCOPES")?.split(/[ ,]+/).filter(Boolean)) ?? DEFAULT_SCOPES;
+  const scopes = (value("GOOGLE_HEALTH_SCOPES")?.split(/[ ,]+/).filter(Boolean)) ?? (remoteMode ? REMOTE_DEFAULT_SCOPES : DEFAULT_SCOPES);
+  if (remoteMode) {
+    for (const scope of scopes) {
+      if (!scope.startsWith("https://www.googleapis.com/auth/googlehealth.") || !scope.endsWith(".readonly")) {
+        throw new Error(`Remote mode permits only read-only Google Health scopes (*.readonly). Unsupported scope: ${scope}`);
+      }
+    }
+  }
   const privacyMode = parsePrivacyMode(value("GOOGLE_HEALTH_PRIVACY_MODE"));
   const cacheEnabled = parseBool(value("GOOGLE_HEALTH_CACHE"), false);
 

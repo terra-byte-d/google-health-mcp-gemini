@@ -40,15 +40,31 @@ type CapabilityInventory = {
   links?: Record<string, string>;
 };
 
-export function buildDataInventory() {
+export function buildDataInventory(allowedScopeFamilies?: ReadonlySet<string>) {
   const capabilities = buildCapabilities() as CapabilityInventory;
-  const categories = (capabilities.supported_data ?? []).map((category) => ({
+  const rawCategories = (capabilities.supported_data ?? []).map((category) => ({
     name: category.name,
     examples: category.examples ?? [],
     tools: category.tools ?? []
   }));
+  const categories = allowedScopeFamilies
+    ? rawCategories
+        .map((category) => {
+          if (category.name === "Identity, profile and settings") {
+            const tools = category.tools.filter((tool) => {
+              if (tool === "google_health_get_settings") return allowedScopeFamilies.has("settings");
+              return allowedScopeFamilies.has("profile");
+            });
+            return { ...category, tools };
+          }
+          return category;
+        })
+        .filter((category) => category.tools.length > 0)
+    : rawCategories;
   const tools = [...new Set(categories.flatMap((category) => category.tools))].sort();
-  const scopes = capabilities.auth_model?.default_scopes ?? [];
+  const scopes = allowedScopeFamilies
+    ? [...allowedScopeFamilies].map((family) => `https://www.googleapis.com/auth/googlehealth.${family}.readonly`)
+    : (capabilities.auth_model?.default_scopes ?? []);
 
   return {
     kind: "data_inventory",
@@ -103,8 +119,11 @@ export function formatInventoryMarkdown(inventory: ReturnType<typeof buildDataIn
   ].join("\n");
 }
 
-export function buildDataTypeCatalog() {
-  const data_types = GOOGLE_HEALTH_DATA_TYPES.map((entry) => ({
+export function buildDataTypeCatalog(allowedScopeFamilies?: ReadonlySet<string>) {
+  const entries = allowedScopeFamilies
+    ? GOOGLE_HEALTH_DATA_TYPES.filter((entry) => allowedScopeFamilies.has(entry.scope))
+    : GOOGLE_HEALTH_DATA_TYPES;
+  const data_types = entries.map((entry) => ({
     slug: entry.slug,
     name: entry.name,
     kind: entry.kind,

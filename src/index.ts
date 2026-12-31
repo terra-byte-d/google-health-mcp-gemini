@@ -9,8 +9,11 @@ import { runCliCommand } from "./cli/commands.js";
 import { registerGoogleHealthPrompts } from "./prompts/google-health-prompts.js";
 import { registerGoogleHealthResources } from "./resources/google-health-resources.js";
 import { installClientSafeToolSchemas } from "./services/client-safe-json-schema.js";
+import { getConfig } from "./services/config.js";
+import { sanitizeServerLog } from "./services/redaction.js";
 import { registerGoogleHealthTools } from "./tools/google-health-tools.js";
-import { isRemoteMode } from "./remote/request-context.js";
+import { getRemoteContext, isRemoteMode } from "./remote/request-context.js";
+import { resolveRemoteActiveScopeFamilies } from "./remote/scopes.js";
 import { runRemote } from "./remote/server.js";
 
 function createServer(remote = false): McpServer {
@@ -19,9 +22,13 @@ function createServer(remote = false): McpServer {
     version: SERVER_VERSION
   });
 
-  registerGoogleHealthTools(server, { remote });
-  registerGoogleHealthResources(server);
-  registerGoogleHealthPrompts(server);
+  const activeScopeFamilies = remote
+    ? resolveRemoteActiveScopeFamilies(getConfig().scopes, getRemoteContext()?.scope)
+    : undefined;
+
+  registerGoogleHealthTools(server, { remote, activeScopeFamilies });
+  registerGoogleHealthResources(server, { remote, activeScopeFamilies });
+  registerGoogleHealthPrompts(server, { remote });
   installClientSafeToolSchemas(server);
   return server;
 }
@@ -61,7 +68,7 @@ async function runHttp(): Promise<void> {
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
     } catch (error) {
-      console.error("MCP HTTP request failed:", error);
+      console.error("MCP HTTP request failed:", sanitizeServerLog(error));
       if (!res.headersSent) {
         res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null });
       }

@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import express, { type Request, type Response, type NextFunction, type Router } from "express";
 import { GOOGLE_HEALTH_AUTH_URL, GOOGLE_HEALTH_TOKEN_URL, SERVER_NAME, SERVER_VERSION } from "../constants.js";
+import { sanitizeServerLog } from "../services/redaction.js";
 import type { GoogleHealthConfig } from "../types.js";
 import { runWithRemoteContext } from "./request-context.js";
 import { nowSeconds, randomToken, s256, Sealer, type SealedPayload } from "./sealed.js";
@@ -324,7 +325,7 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
         code_verifier: authz.google_verifier
       });
     } catch (error) {
-      console.error("Google code exchange failed:", (error as Error).message);
+      console.error("Google code exchange failed:", sanitizeServerLog(error));
       return redirectError(res, authz.redirect_uri, authz.state, "server_error", "Google token exchange failed.");
     }
 
@@ -425,7 +426,7 @@ export function createRemoteOAuth(options: RemoteOAuthOptions) {
         grant.scope ??= refresh.scope;
         return res.json(issueTokens(sealer, grant, refresh.email, refresh.client_id));
       } catch (error) {
-        console.warn("Google refresh failed:", (error as Error).message);
+        console.warn("Google refresh failed:", sanitizeServerLog(error));
         return oauthError(res, 400, "invalid_grant", "Google refused to refresh this grant. Reconnect the server.");
       }
     }

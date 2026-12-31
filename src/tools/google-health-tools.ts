@@ -53,6 +53,7 @@ import {
 } from "../services/profile-store.js";
 import { buildDailySummary, buildWeeklySummary, formatSummaryMarkdown } from "../services/summary.js";
 import { GoogleHealthClient } from "../services/google-health-client.js";
+import { filterDataTypesByScopeFamilies, scopeFamilyForDataType } from "../remote/scopes.js";
 
 function client(): GoogleHealthClient {
   return new GoogleHealthClient(getConfig());
@@ -79,12 +80,87 @@ export const LOCAL_ONLY_TOOLS = new Set([
   "google_health_onboarding"
 ]);
 
+export const REMOTE_EXCLUDED_TOOLS = new Set([
+  ...LOCAL_ONLY_TOOLS,
+  "google_health_revoke_access",
+  "google_health_quickstart",
+  "google_health_demo",
+  "google_health_agent_manifest"
+]);
+
+const REMOTE_TOOL_REQUIRED_SCOPE_FAMILY: Readonly<Record<string, string>> = {
+  google_health_get_identity: "profile",
+  google_health_get_profile: "profile",
+  google_health_get_settings: "settings"
+};
+
 export interface RegisterToolsOptions {
   remote?: boolean;
+  activeScopeFamilies?: ReadonlySet<string>;
+}
+
+function resolveToolPrivacyMode(
+  config: ReturnType<typeof getConfig>,
+  override: "summary" | "structured" | "raw" | undefined,
+  opts: { explicit_user_intent?: boolean } | undefined,
+  remote: boolean
+): "summary" | "structured" | "raw" {
+  const resolved = resolvePrivacyMode(config, override, opts);
+  return remote && resolved === "raw" ? "structured" : resolved;
+}
+
+function checkRemoteDataTypeScope(
+  dataType: string,
+  remote: boolean,
+  activeScopeFamilies?: ReadonlySet<string>
+): string | undefined {
+  if (!remote || !activeScopeFamilies) return undefined;
+  const required = scopeFamilyForDataType(dataType);
+  if (required && !activeScopeFamilies.has(required)) {
+    return `SCOPE_NOT_GRANTED: data_type "${dataType}" requires scope googlehealth.${required}.readonly, which is not enabled on this server.`;
+  }
+  return undefined;
+}
+
+function scopedDataTypeSchema(
+  activeScopeFamilies: ReadonlySet<string>,
+  preferredDefault: string,
+  verb?: "list" | "reconcile" | "rollup"
+) {
+  const entries = filterDataTypesByScopeFamilies(activeScopeFamilies).filter((entry) =>
+    verb ? (entry.supports as readonly string[]).includes(verb) : true
+  );
+  const slugs = entries.map((entry) => entry.slug);
+  const fallback = slugs.includes(preferredDefault as (typeof slugs)[number])
+    ? preferredDefault
+    : (slugs[0] ?? preferredDefault);
+  return z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9-]*$/)
+    .describe(
+      `Google Health data type in kebab case. Active slugs for this server's granted scopes: ${slugs.join(", ")}.`
+    )
+    .default(fallback);
 }
 
 export function registerGoogleHealthTools(mcpServer: McpServer, options: RegisterToolsOptions = {}): void {
-  const server = options.remote ? remoteToolFilter(mcpServer) : mcpServer;
+  const remote = Boolean(options.remote);
+  const activeScopeFamilies = options.activeScopeFamilies;
+  const server = remote ? remoteToolFilter(mcpServer, activeScopeFamilies) : mcpServer;
+
+  const listInputShape = remote && activeScopeFamilies
+    ? { ...DataPointsInputSchema.shape, data_type: scopedDataTypeSchema(activeScopeFamilies, "sleep", "list") }
+    : DataPointsInputSchema.shape;
+  const reconcileInputShape = remote && activeScopeFamilies
+    ? { ...ReconcileInputSchema.shape, data_type: scopedDataTypeSchema(activeScopeFamilies, "sleep", "reconcile") }
+    : ReconcileInputSchema.shape;
+  const dailyRollupInputShape = remote && activeScopeFamilies
+    ? { ...DailyRollupInputSchema.shape, data_type: scopedDataTypeSchema(activeScopeFamilies, "heart-rate", "rollup") }
+    : DailyRollupInputSchema.shape;
+  const rollupInputShape = remote && activeScopeFamilies
+    ? { ...RollupInputSchema.shape, data_type: scopedDataTypeSchema(activeScopeFamilies, "heart-rate", "rollup") }
+    : RollupInputSchema.shape;
+
   server.registerTool("google_health_data_inventory", {
     title: "Google Health Data Inventory",
     description: "Inventory supported Google Health data types, auth scopes, privacy modes and recommended first calls without calling Google APIs.",
@@ -92,7 +168,7 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
     outputSchema: DataInventoryOutputSchema.shape,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   }, async ({ response_format }) => {
-    const inventory = buildDataInventory();
+    const inventory = buildDataInventory(remote ? activeScopeFamilies : undefined);
     return makeResponse(inventory, response_format, formatInventoryMarkdown(inventory));
   });
 
@@ -103,7 +179,7 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
     outputSchema: DataTypeCatalogOutputSchema.shape,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   }, async ({ response_format }) => {
-    const catalog = buildDataTypeCatalog();
+    const catalog = buildDataTypeCatalog(remote ? activeScopeFamilies : undefined);
     return makeResponse(catalog, response_format, formatDataTypeCatalogMarkdown(catalog));
   });
 
@@ -114,10 +190,21 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
     outputSchema: CoverageOutputSchema,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   }, async ({ live, date, data_source_family, data_types, response_format }) => {
-    const options = { date, dataSourceFamily: data_source_family, dataTypes: data_types };
+    let resolvedDataTypes = data_types;
+    if (remote && activeScopeFamilies) {
+      if (data_types && data_types.length > 0) {
+        const denied = data_types.find((slug) => checkRemoteDataTypeScope(slug, remote, activeScopeFamilies));
+        if (denied) {
+          return makeError(checkRemoteDataTypeScope(denied, remote, activeScopeFamilies)!);
+        }
+      } else {
+        resolvedDataTypes = filterDataTypesByScopeFamilies(activeScopeFamilies).map((entry) => entry.slug);
+      }
+    }
+    const coverageOptions = { date, dataSourceFamily: data_source_family, dataTypes: resolvedDataTypes };
     const report = live
-      ? await buildLiveDataTypeCoverage(client(), options)
-      : buildDataTypeCoveragePlan(options);
+      ? await buildLiveDataTypeCoverage(client(), coverageOptions)
+      : buildDataTypeCoveragePlan(coverageOptions);
     return makeResponse(report, response_format, formatCoverageMarkdown(report));
   });
 
@@ -273,7 +360,7 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
     let mode: "summary" | "structured" | "raw" = privacy_mode ?? "structured";
     try {
       const config = getConfig();
-      mode = resolvePrivacyMode(config, privacy_mode, { explicit_user_intent });
+      mode = resolveToolPrivacyMode(config, privacy_mode, { explicit_user_intent }, remote);
       const data = applyPrivacy(endpoint, await new GoogleHealthClient(config).getIdentity(), mode);
       return makeResponse(endpointOutput(endpoint, mode, data), response_format, bulletList("Google Health Identity", data as Record<string, unknown>));
     } catch (error) {
@@ -292,7 +379,7 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
     let mode: "summary" | "structured" | "raw" = privacy_mode ?? "structured";
     try {
       const config = getConfig();
-      mode = resolvePrivacyMode(config, privacy_mode, { explicit_user_intent });
+      mode = resolveToolPrivacyMode(config, privacy_mode, { explicit_user_intent }, remote);
       const data = applyPrivacy(endpoint, await new GoogleHealthClient(config).getProfile(), mode);
       return makeResponse(endpointOutput(endpoint, mode, data), response_format, bulletList("Google Health Profile", data as Record<string, unknown>));
     } catch (error) {
@@ -311,7 +398,7 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
     let mode: "summary" | "structured" | "raw" = privacy_mode ?? "structured";
     try {
       const config = getConfig();
-      mode = resolvePrivacyMode(config, privacy_mode, { explicit_user_intent });
+      mode = resolveToolPrivacyMode(config, privacy_mode, { explicit_user_intent }, remote);
       const data = applyPrivacy(endpoint, await new GoogleHealthClient(config).getSettings(), mode);
       return makeResponse(endpointOutput(endpoint, mode, data), response_format, bulletList("Google Health Settings", data as Record<string, unknown>));
     } catch (error) {
@@ -321,16 +408,18 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
 
   server.registerTool("google_health_list_data_points", {
     title: "List Google Health Data Points",
-    description: "Query detailed data points for a Google Health data type. Use kebab-case endpoint data types, e.g. steps, sleep, heart-rate.",
-    inputSchema: DataPointsInputSchema.shape,
+    description: "Query detailed data points for a Google Health data type. Use kebab-case endpoint data types, e.g. sleep, daily-heart-rate-variability, daily-resting-heart-rate, daily-oxygen-saturation, daily-sleep-temperature-derivations.",
+    inputSchema: listInputShape,
     outputSchema: EndpointDataOutputSchema.shape,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
   }, async (params) => {
     const endpoint = `/v4/users/me/dataTypes/${params.data_type}/dataPoints`;
     let mode: "summary" | "structured" | "raw" = params.privacy_mode ?? "structured";
+    const scopeError = checkRemoteDataTypeScope(params.data_type, remote, activeScopeFamilies);
+    if (scopeError) return makeError(scopeError);
     try {
       const config = getConfig();
-      mode = resolvePrivacyMode(config, params.privacy_mode, { explicit_user_intent: (params as { explicit_user_intent?: boolean }).explicit_user_intent });
+      mode = resolveToolPrivacyMode(config, params.privacy_mode, { explicit_user_intent: (params as { explicit_user_intent?: boolean }).explicit_user_intent }, remote);
       const data = applyPrivacy(endpoint, await new GoogleHealthClient(config).listDataPoints({
         dataType: params.data_type,
         filter: params.filter,
@@ -346,15 +435,17 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
   server.registerTool("google_health_reconcile_data_points", {
     title: "Reconcile Google Health Data Points",
     description: "Read a reconciled stream for one data type across sources. Supports all-sources, google-wearables and google-sources data source families.",
-    inputSchema: ReconcileInputSchema.shape,
+    inputSchema: reconcileInputShape,
     outputSchema: EndpointDataOutputSchema.shape,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
   }, async (params) => {
     const endpoint = `/v4/users/me/dataTypes/${params.data_type}/dataPoints:reconcile`;
     let mode: "summary" | "structured" | "raw" = params.privacy_mode ?? "structured";
+    const scopeError = checkRemoteDataTypeScope(params.data_type, remote, activeScopeFamilies);
+    if (scopeError) return makeError(scopeError);
     try {
       const config = getConfig();
-      mode = resolvePrivacyMode(config, params.privacy_mode, { explicit_user_intent: (params as { explicit_user_intent?: boolean }).explicit_user_intent });
+      mode = resolveToolPrivacyMode(config, params.privacy_mode, { explicit_user_intent: (params as { explicit_user_intent?: boolean }).explicit_user_intent }, remote);
       const data = applyPrivacy(endpoint, await new GoogleHealthClient(config).reconcileDataPoints({
         dataType: params.data_type,
         filter: params.filter,
@@ -370,16 +461,18 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
 
   server.registerTool("google_health_daily_rollup", {
     title: "Google Health Daily Rollup",
-    description: "Aggregate a data type over civil days using Google Health dailyRollUp. Useful for steps, distance, calories, active minutes, weight and heart summaries.",
-    inputSchema: DailyRollupInputSchema.shape,
+    description: "Aggregate a data type over civil days using Google Health dailyRollUp.",
+    inputSchema: dailyRollupInputShape,
     outputSchema: EndpointDataOutputSchema.shape,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
   }, async (params) => {
     const endpoint = `/v4/users/me/dataTypes/${params.data_type}/dataPoints:dailyRollUp`;
     let mode: "summary" | "structured" | "raw" = params.privacy_mode ?? "structured";
+    const scopeError = checkRemoteDataTypeScope(params.data_type, remote, activeScopeFamilies);
+    if (scopeError) return makeError(scopeError);
     try {
       const config = getConfig();
-      mode = resolvePrivacyMode(config, params.privacy_mode, { explicit_user_intent: (params as { explicit_user_intent?: boolean }).explicit_user_intent });
+      mode = resolveToolPrivacyMode(config, params.privacy_mode, { explicit_user_intent: (params as { explicit_user_intent?: boolean }).explicit_user_intent }, remote);
       const data = applyPrivacy(endpoint, await new GoogleHealthClient(config).dailyRollup({
         dataType: params.data_type,
         startDate: params.start_date,
@@ -399,15 +492,17 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
   server.registerTool("google_health_rollup", {
     title: "Google Health Physical-Time Rollup",
     description: "Aggregate a data type over physical time intervals using Google Health rollUp.",
-    inputSchema: RollupInputSchema.shape,
+    inputSchema: rollupInputShape,
     outputSchema: EndpointDataOutputSchema.shape,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
   }, async (params) => {
     const endpoint = `/v4/users/me/dataTypes/${params.data_type}/dataPoints:rollUp`;
     let mode: "summary" | "structured" | "raw" = params.privacy_mode ?? "structured";
+    const scopeError = checkRemoteDataTypeScope(params.data_type, remote, activeScopeFamilies);
+    if (scopeError) return makeError(scopeError);
     try {
       const config = getConfig();
-      mode = resolvePrivacyMode(config, params.privacy_mode, { explicit_user_intent: (params as { explicit_user_intent?: boolean }).explicit_user_intent });
+      mode = resolveToolPrivacyMode(config, params.privacy_mode, { explicit_user_intent: (params as { explicit_user_intent?: boolean }).explicit_user_intent }, remote);
       const data = applyPrivacy(endpoint, await new GoogleHealthClient(config).rollup({
         dataType: params.data_type,
         startTime: params.start_time,
@@ -505,7 +600,10 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
   }, async (params) => {
     try {
-      const summary = await buildDailySummary(client(), params);
+      const summary = await buildDailySummary(client(), {
+        ...params,
+        allowedScopeFamilies: remote ? activeScopeFamilies : undefined
+      });
       return makeResponse(summary, params.response_format, formatSummaryMarkdown(summary));
     } catch (error) {
       return makeSummaryError("daily_summary", (error as Error).message, params.response_format);
@@ -514,13 +612,16 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
 
   server.registerTool("google_health_weekly_summary", {
     title: "Google Health Weekly Review",
-    description: "Build a weekly Google Health scorecard with activity, sleep, heart context and missing-data awareness. Read-only, beta, non-medical.",
+    description: "Build a weekly Google Health scorecard with sleep, heart context and missing-data awareness. Read-only, beta, non-medical.",
     inputSchema: WeeklySummaryInputSchema.shape,
     outputSchema: SummaryOutputSchema,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
   }, async (params) => {
     try {
-      const summary = await buildWeeklySummary(client(), params);
+      const summary = await buildWeeklySummary(client(), {
+        ...params,
+        allowedScopeFamilies: remote ? activeScopeFamilies : undefined
+      });
       return makeResponse(summary, params.response_format, formatSummaryMarkdown(summary));
     } catch (error) {
       return makeSummaryError("weekly_summary", (error as Error).message, params.response_format);
@@ -529,13 +630,16 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
 
   server.registerTool("google_health_wellness_context", {
     title: "Google Health Wellness Context",
-    description: "Normalize Google Health activity/sleep context into the shared wellness_context shape for recommendation engines.",
+    description: "Normalize Google Health sleep and recovery context into the shared wellness_context shape for recommendation engines.",
     inputSchema: WellnessContextInputSchema.shape,
     outputSchema: WellnessContextOutputSchema.shape,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
   }, async (params) => {
     try {
-      const context = await buildWellnessContext(client(), params);
+      const context = await buildWellnessContext(client(), {
+        ...params,
+        allowedScopeFamilies: remote ? activeScopeFamilies : undefined
+      });
       return makeResponse(context, params.response_format, formatWellnessContextMarkdown(context));
     } catch (error) {
       return makeError((error as Error).message);
@@ -664,12 +768,19 @@ export function registerGoogleHealthTools(mcpServer: McpServer, options: Registe
   // the open TO-VERIFY items before enabling a live POST.
 }
 
-function remoteToolFilter(mcpServer: McpServer): McpServer {
+function remoteToolFilter(mcpServer: McpServer, activeScopeFamilies?: ReadonlySet<string>): McpServer {
   const register = mcpServer.registerTool.bind(mcpServer) as (...args: unknown[]) => unknown;
   return new Proxy(mcpServer, {
     get(target, prop, receiver) {
       if (prop === "registerTool") {
-        return (name: string, ...rest: unknown[]) => (LOCAL_ONLY_TOOLS.has(name) ? undefined : register(name, ...rest));
+        return (name: string, config: { annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }, ...rest: unknown[]) => {
+          if (REMOTE_EXCLUDED_TOOLS.has(name)) return undefined;
+          const requiredFamily = REMOTE_TOOL_REQUIRED_SCOPE_FAMILY[name];
+          if (requiredFamily && activeScopeFamilies && !activeScopeFamilies.has(requiredFamily)) return undefined;
+          const annotations = config?.annotations;
+          if (annotations?.readOnlyHint !== true || annotations?.destructiveHint === true) return undefined;
+          return register(name, config, ...rest);
+        };
       }
       return Reflect.get(target, prop, receiver);
     }

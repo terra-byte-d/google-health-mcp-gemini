@@ -16,9 +16,9 @@ import { disabledCacheStatus, type CacheStatus } from "./cache-status.js";
 import { fetchWithCache, getCacheStats } from "./http-cache.js";
 import { resolveDate, type TodayContext } from "./dates.js";
 import { fetchWithRetry } from "./http-retry.js";
-import { redactErrorMessage } from "./redaction.js";
+import { redactErrorMessage, sanitizeServerLog } from "./redaction.js";
 import { TokenStore } from "./token-store.js";
-import { getRemoteContext } from "../remote/request-context.js";
+import { getRemoteContext, isRemoteMode } from "../remote/request-context.js";
 
 export interface PageParams {
   pageSize?: number;
@@ -358,6 +358,17 @@ export class GoogleHealthClient {
     const text = await response.text();
     const payload = text ? safeJson(text) : null;
     if (!response.ok) {
+      if (isRemoteMode() || getRemoteContext()) {
+        const apiErr = payload && typeof payload === "object" && "error" in payload
+          ? (payload as { error?: { status?: unknown; code?: unknown } }).error
+          : undefined;
+        const statusCode = typeof apiErr?.status === "string" && /^[A-Z0-9_]{1,64}$/.test(apiErr.status)
+          ? apiErr.status
+          : typeof apiErr?.code === "number"
+            ? String(apiErr.code)
+            : sanitizeServerLog(response.statusText || "upstream_error");
+        throw new Error(`Google Health API HTTP ${response.status}: ${statusCode}`);
+      }
       const details = payload && typeof payload === "object" ? JSON.stringify(payload) : text;
       throw new Error(`Google Health API HTTP ${response.status}: ${redactErrorMessage(details || response.statusText)}`);
     }

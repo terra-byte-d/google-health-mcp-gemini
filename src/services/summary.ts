@@ -1,17 +1,20 @@
 import type { GoogleHealthClient } from "./google-health-client.js";
 import { resolveDate, todayIn, type TodayContext } from "./dates.js";
 import { profileTimezone } from "./profile-store.js";
-import { redactErrorMessage } from "./redaction.js";
+import { redactErrorMessage, sanitizeServerLog } from "./redaction.js";
+import { isRemoteMode } from "../remote/request-context.js";
 
 type UnknownRecord = Record<string, unknown>;
 
 export interface DailySummaryOptions extends TodayContext {
   date?: string;
+  allowedScopeFamilies?: ReadonlySet<string>;
 }
 
 export interface WeeklySummaryOptions extends TodayContext {
   days: number;
   compare_days?: number;
+  allowedScopeFamilies?: ReadonlySet<string>;
 }
 
 function isObject(value: unknown): value is UnknownRecord {
@@ -28,7 +31,9 @@ async function safe<T>(fn: () => Promise<T>, endpoint: string): Promise<T | { er
   try {
     return await fn();
   } catch (error) {
-    const message = redactErrorMessage(error instanceof Error ? error.message : String(error));
+    const message = isRemoteMode()
+      ? sanitizeServerLog(error)
+      : redactErrorMessage(error instanceof Error ? error.message : String(error));
     process.stderr.write(`[google-health-mcp] summary domain error: ${message}\n`);
     return { error: message, endpoint };
   }
@@ -50,19 +55,47 @@ export function sleepCivilEndFilter(startDate: string, endDateExclusive: string)
   return `sleep.interval.civil_end_time >= "${startDate}" AND sleep.interval.civil_end_time < "${endDateExclusive}"`;
 }
 
-async function dailyBundle(client: Pick<GoogleHealthClient, "dailyRollup" | "reconcileDataPoints">, date: string) {
+async function dailyBundle(
+  client: Pick<GoogleHealthClient, "dailyRollup" | "reconcileDataPoints">,
+  date: string,
+  allowedScopeFamilies?: ReadonlySet<string>
+) {
   const endDate = addDays(date, 1);
-  const [steps, distance, calories, activeZoneMinutes, heartRate, sleep, hrv, weight] = await Promise.all([
-    safe(() => client.dailyRollup({ dataType: "steps", startDate: date, endDate }), "dailyRollUp:steps"),
-    safe(() => client.dailyRollup({ dataType: "distance", startDate: date, endDate }), "dailyRollUp:distance"),
-    safe(() => client.dailyRollup({ dataType: "total-calories", startDate: date, endDate }), "dailyRollUp:total-calories"),
-    safe(() => client.dailyRollup({ dataType: "active-zone-minutes", startDate: date, endDate }), "dailyRollUp:active-zone-minutes"),
-    safe(() => client.reconcileDataPoints({ dataType: "daily-resting-heart-rate", filter: dailyDateFilter("daily_resting_heart_rate", date, endDate), pageSize: 25 }), "reconcile:daily-resting-heart-rate"),
-    safe(() => client.reconcileDataPoints({ dataType: "sleep", filter: sleepCivilEndFilter(date, endDate), pageSize: 25, dataSourceFamily: "users/me/dataSourceFamilies/google-wearables" }), "reconcile:sleep"),
-    safe(() => client.reconcileDataPoints({ dataType: "daily-heart-rate-variability", filter: dailyDateFilter("daily_heart_rate_variability", date, endDate), pageSize: 25 }), "reconcile:daily-heart-rate-variability"),
-    safe(() => client.dailyRollup({ dataType: "weight", startDate: date, endDate }), "dailyRollUp:weight")
+  const scoped = allowedScopeFamilies !== undefined;
+  const allowActivity = !scoped || allowedScopeFamilies.has("activity_and_fitness");
+  const allowSleep = !scoped || allowedScopeFamilies.has("sleep");
+  const allowHealthMetrics = !scoped || allowedScopeFamilies.has("health_metrics_and_measurements");
+  const skipped = Promise.resolve(undefined);
+
+  const [steps, distance, calories, activeZoneMinutes, heartRate, sleep, hrv, weight, spo2, sleepTemp] = await Promise.all([
+    allowActivity ? safe(() => client.dailyRollup({ dataType: "steps", startDate: date, endDate }), "dailyRollUp:steps") : skipped,
+    allowActivity ? safe(() => client.dailyRollup({ dataType: "distance", startDate: date, endDate }), "dailyRollUp:distance") : skipped,
+    allowActivity ? safe(() => client.dailyRollup({ dataType: "total-calories", startDate: date, endDate }), "dailyRollUp:total-calories") : skipped,
+    allowActivity ? safe(() => client.dailyRollup({ dataType: "active-zone-minutes", startDate: date, endDate }), "dailyRollUp:active-zone-minutes") : skipped,
+    allowHealthMetrics ? safe(() => client.reconcileDataPoints({ dataType: "daily-resting-heart-rate", filter: dailyDateFilter("daily_resting_heart_rate", date, endDate), pageSize: 25 }), "reconcile:daily-resting-heart-rate") : skipped,
+    allowSleep ? safe(() => client.reconcileDataPoints({ dataType: "sleep", filter: sleepCivilEndFilter(date, endDate), pageSize: 25, dataSourceFamily: "users/me/dataSourceFamilies/google-wearables" }), "reconcile:sleep") : skipped,
+    allowHealthMetrics ? safe(() => client.reconcileDataPoints({ dataType: "daily-heart-rate-variability", filter: dailyDateFilter("daily_heart_rate_variability", date, endDate), pageSize: 25 }), "reconcile:daily-heart-rate-variability") : skipped,
+    allowHealthMetrics ? safe(() => client.dailyRollup({ dataType: "weight", startDate: date, endDate }), "dailyRollUp:weight") : skipped,
+    scoped && allowHealthMetrics ? safe(() => client.reconcileDataPoints({ dataType: "daily-oxygen-saturation", filter: dailyDateFilter("daily_oxygen_saturation", date, endDate), pageSize: 25 }), "reconcile:daily-oxygen-saturation") : skipped,
+    scoped && allowHealthMetrics ? safe(() => client.reconcileDataPoints({ dataType: "daily-sleep-temperature-derivations", filter: dailyDateFilter("daily_sleep_temperature_derivations", date, endDate), pageSize: 25 }), "reconcile:daily-sleep-temperature-derivations") : skipped
   ]);
-  return { date, steps, distance, calories, activeZoneMinutes, heartRate, sleep, hrv, weight };
+  return {
+    date,
+    scoped,
+    allowActivity,
+    allowSleep,
+    allowHealthMetrics,
+    steps,
+    distance,
+    calories,
+    activeZoneMinutes,
+    heartRate,
+    sleep,
+    hrv,
+    weight,
+    spo2,
+    sleepTemp
+  };
 }
 
 function firstRollup(payload: unknown, key: string): UnknownRecord {
@@ -148,6 +181,8 @@ function dailyStats(bundle: Awaited<ReturnType<typeof dailyBundle>>) {
   const weight = firstRollup(bundle.weight, "weight");
   const heartPoint = reconciled(bundle.heartRate)[0];
   const hrvPoint = reconciled(bundle.hrv)[0];
+  const spo2Point = reconciled(bundle.spo2)[0];
+  const sleepTempPoint = reconciled(bundle.sleepTemp)[0];
 
   const stepsVal = findNestedNumber(steps, ["countSum", "count"]);
   const distanceVal = distanceMeters(distance);
@@ -157,6 +192,35 @@ function dailyStats(bundle: Awaited<ReturnType<typeof dailyBundle>>) {
   const heartVal = findNestedNumber(heartPoint, ["beatsPerMinute", "bpm", "value", "restingHeartRate"]);
   const hrvVal = findNestedNumber(hrvPoint, ["rmssd", "rmssdMillis", "value"]);
   const weightVal = weightKg(weight);
+  const spo2Val = findNestedNumber(spo2Point, ["percentage", "oxygenSaturationPercentage", "averagePercentage", "spo2", "value"]);
+  const sleepTempVal = findNestedNumber(sleepTempPoint, [
+    "relativeTemperatureCelsius",
+    "nightlyTemperatureCelsius",
+    "temperatureDeltaCelsius",
+    "deltaCelsius",
+    "temperatureCelsius",
+    "value"
+  ]);
+
+  const missingOrFailed: Record<string, boolean> = {};
+  if (bundle.allowActivity) {
+    missingOrFailed.steps = stepsVal === undefined;
+    missingOrFailed.distance = distanceVal === undefined;
+    missingOrFailed.calories = caloriesVal === undefined;
+    missingOrFailed.active_zone_minutes = azmVal === undefined;
+  }
+  if (bundle.allowSleep) {
+    missingOrFailed.sleep = sleepVal === undefined;
+  }
+  if (bundle.allowHealthMetrics) {
+    missingOrFailed.heart = heartVal === undefined;
+    missingOrFailed.hrv = hrvVal === undefined;
+    missingOrFailed.weight = weightVal === undefined;
+    if (bundle.scoped) {
+      missingOrFailed.oxygen_saturation = spo2Val === undefined;
+      missingOrFailed.sleep_temperature = sleepTempVal === undefined;
+    }
+  }
 
   return {
     date: bundle.date,
@@ -168,16 +232,8 @@ function dailyStats(bundle: Awaited<ReturnType<typeof dailyBundle>>) {
     resting_heart_rate: heartVal,
     hrv_rmssd: hrvVal,
     weight_kg: weightVal,
-    missing_or_failed: {
-      steps: stepsVal === undefined,
-      distance: distanceVal === undefined,
-      calories: caloriesVal === undefined,
-      active_zone_minutes: azmVal === undefined,
-      sleep: sleepVal === undefined,
-      heart: heartVal === undefined,
-      hrv: hrvVal === undefined,
-      weight: weightVal === undefined
-    }
+    ...(bundle.scoped ? { oxygen_saturation_pct: spo2Val, sleep_temperature_delta_c: sleepTempVal } : {}),
+    missing_or_failed: missingOrFailed
   };
 }
 
@@ -193,7 +249,7 @@ function round(value?: number, digits = 1): number | undefined {
   return Math.round(value * factor) / factor;
 }
 
-function aggregateStats(days: ReturnType<typeof dailyStats>[]) {
+function aggregateStats(days: ReturnType<typeof dailyStats>[], scoped = false) {
   return {
     days: days.length,
     avg_steps: round(avg(days.map((day) => day.steps)), 0),
@@ -201,6 +257,12 @@ function aggregateStats(days: ReturnType<typeof dailyStats>[]) {
     avg_active_zone_minutes: round(avg(days.map((day) => day.active_zone_minutes)), 0),
     avg_resting_heart_rate: round(avg(days.map((day) => day.resting_heart_rate)), 0),
     avg_hrv_rmssd: round(avg(days.map((day) => day.hrv_rmssd)), 1),
+    ...(scoped
+      ? {
+          avg_oxygen_saturation_pct: round(avg(days.map((day) => day.oxygen_saturation_pct)), 1),
+          avg_sleep_temperature_delta_c: round(avg(days.map((day) => day.sleep_temperature_delta_c)), 2)
+        }
+      : {}),
     days_with_steps: days.filter((day) => day.steps !== undefined).length,
     days_with_sleep: days.filter((day) => day.sleep_minutes !== undefined).length,
     days_with_heart: days.filter((day) => day.resting_heart_rate !== undefined).length
@@ -232,7 +294,7 @@ function actions(stats: ReturnType<typeof dailyStats>, weekly?: ReturnType<typeo
 export async function buildDailySummary(client: Pick<GoogleHealthClient, "dailyRollup" | "reconcileDataPoints">, options: DailySummaryOptions) {
   const timezone = options.timezone ?? await profileTimezone();
   const date = resolveDate(options.date, { ...options, timezone });
-  const bundle = await dailyBundle(client, date);
+  const bundle = await dailyBundle(client, date, options.allowedScopeFamilies);
   const stats = dailyStats(bundle);
   return {
     kind: "daily_summary" as const,
@@ -261,16 +323,18 @@ export async function buildWeeklySummary(client: Pick<GoogleHealthClient, "daily
   const days = Math.max(options.days, 7);
   const timezone = options.timezone ?? await profileTimezone();
   const today = todayIn(timezone, options.now);
-  const current = (await Promise.all(Array.from({ length: days }, (_, index) => dailyBundle(client, addDays(today, -index)))))
+  const scoped = options.allowedScopeFamilies !== undefined;
+  const allowActivity = !scoped || options.allowedScopeFamilies!.has("activity_and_fitness");
+  const current = (await Promise.all(Array.from({ length: days }, (_, index) => dailyBundle(client, addDays(today, -index), options.allowedScopeFamilies))))
     .map(dailyStats)
     .reverse();
   const previous = options.compare_days && options.compare_days > 0
-    ? (await Promise.all(Array.from({ length: options.compare_days }, (_, index) => dailyBundle(client, addDays(today, -(days + index))))))
+    ? (await Promise.all(Array.from({ length: options.compare_days }, (_, index) => dailyBundle(client, addDays(today, -(days + index)), options.allowedScopeFamilies))))
       .map(dailyStats)
       .reverse()
     : [];
-  const currentStats = aggregateStats(current);
-  const previousStats = previous.length ? aggregateStats(previous) : undefined;
+  const currentStats = aggregateStats(current, scoped);
+  const previousStats = previous.length ? aggregateStats(previous, scoped) : undefined;
   return {
     kind: "weekly_summary" as const,
     generated_at: new Date(options.now ?? Date.now()).toISOString(),
@@ -281,7 +345,7 @@ export async function buildWeeklySummary(client: Pick<GoogleHealthClient, "daily
       days_with_steps: currentStats.days_with_steps,
       days_with_sleep: currentStats.days_with_sleep,
       days_with_heart: currentStats.days_with_heart,
-      confidence: currentStats.days_with_steps >= 5 || currentStats.days_with_sleep >= 5 ? "medium" : "low"
+      confidence: currentStats.days_with_steps >= 5 || currentStats.days_with_sleep >= 5 || currentStats.days_with_heart >= 5 ? "medium" : "low"
     },
     scorecard: {
       current: currentStats,
@@ -289,11 +353,11 @@ export async function buildWeeklySummary(client: Pick<GoogleHealthClient, "daily
     },
     diagnostic: {
       load_classification: classifyWeeklyLoad(currentStats),
-      bottlenecks: inferBottlenecks(currentStats),
+      bottlenecks: inferBottlenecks(currentStats, allowActivity),
       action_candidates: actions(current[current.length - 1] ?? current[0], currentStats),
       next_week_success_metrics: [
         "Keep enough valid days to trust trends before optimizing conclusions.",
-        "Compare sleep, active minutes and resting heart rate together.",
+        "Compare sleep, resting heart rate, and HRV trends together.",
         "Use reconciled streams for source-specific questions such as watch-only sleep."
       ]
     },
@@ -310,11 +374,11 @@ function classifyWeeklyLoad(stats: ReturnType<typeof aggregateStats>): string {
   return "normal";
 }
 
-function inferBottlenecks(stats: ReturnType<typeof aggregateStats>): string[] {
+function inferBottlenecks(stats: ReturnType<typeof aggregateStats>, allowActivity = true): string[] {
   const out: string[] = [];
   if (stats.days_with_sleep < 4) out.push("sleep_data_sparse");
   if (stats.avg_sleep_hours !== undefined && stats.avg_sleep_hours < 6.5) out.push("sleep_duration");
-  if (stats.days_with_steps < 4) out.push("activity_data_sparse");
+  if (allowActivity && stats.days_with_steps < 4) out.push("activity_data_sparse");
   if (stats.days_with_heart < 3) out.push("heart_context_sparse");
   return out.length ? out : ["none_obvious_from_available_data"];
 }

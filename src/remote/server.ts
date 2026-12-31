@@ -4,6 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { GOOGLE_HEALTH_AUTH_URL, GOOGLE_HEALTH_TOKEN_URL, SERVER_NAME, SERVER_VERSION } from "../constants.js";
 import { getConfig } from "../services/config.js";
+import { sanitizeServerLog } from "../services/redaction.js";
 import { createRemoteOAuth, parseAllowedEmails, parseAllowedRedirectUris } from "./oauth.js";
 import { Sealer } from "./sealed.js";
 
@@ -116,7 +117,7 @@ export async function runRemote(createServer: () => McpServer): Promise<void> {
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
     } catch (error) {
-      console.error("MCP HTTP request failed:", error);
+      console.error("MCP HTTP request failed:", sanitizeServerLog(error));
       if (!res.headersSent) {
         res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null });
       }
